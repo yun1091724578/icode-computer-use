@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Windows Helper & Wheels
+    runs-on: windows-latest
+    steps:
+      - name: Checkout plugin repo
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/cua-helper
+
+      - name: Build release Windows helper
+        run: cargo build --locked --release --manifest-path native/cua-helper/Cargo.toml
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build pure and bundled Windows wheels
+        shell: pwsh
+        run: |
+          uv python install 3.14.10
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item native/cua-helper/target/release/icode-cua-helper.exe dist/icode-cua-helper-win-x86_64.exe -Force
+          uv run --no-project --python 3.14.10 python scripts/build_wheel.py --out-dir dist
+          uv run --no-project --python 3.14.10 python scripts/build_wheel.py --bundle-helper --helper dist/icode-cua-helper-win-x86_64.exe --platform-tag win_amd64 --out-dir dist
+          $lines = Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $lines | Set-Content -Path dist/SHA256SUMS.txt -Encoding utf8NoBOM
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release create $tag dist/icode-cua-helper-win-x86_64.exe dist/*.whl dist/SHA256SUMS.txt `
+            --title "icode-computer-use $tag" `
+            --generate-notes

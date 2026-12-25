@@ -2,8 +2,16 @@
 name = "icode-computer-use"
 version = "0.1.0"
 description = "Pure-plugin OS desktop automation extension for iCode with 7 strongly-typed tools, compact UIA/AX observation, and single-file native helper."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.14"
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/yun1091724578/icode-computer-use"
+Repository = "https://github.com/yun1091724578/icode-computer-use"
+Issues = "https://github.com/yun1091724578/icode-computer-use/issues"
 
 [project.entry-points."chrys.extensions"]
 computer = "icode_computer_use:extension"
@@ -22,6 +30,8 @@ packages = ["icode_computer_use"]
 dev = [
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
+    "ruff==0.17.3",
+    "ty==0.0.95",
 ]
 
 [tool.pytest.ini_options]

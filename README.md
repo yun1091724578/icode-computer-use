@@ -1,5 +1,8 @@
 # iCode Computer-Use Plugin (`yun1091724578/computer-use`)
 
+[![CI](https://github.com/yun1091724578/icode-computer-use/actions/workflows/ci.yml/badge.svg)](https://github.com/yun1091724578/icode-computer-use/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 ## Quick Install via `icode plugin install`
 
 On Windows 10 or 11, Computer Use can read windows and control the desktop. Review the Python package and the native helper source before proceeding. Install the plugin directly from this Git repository, build the native helper with Rust + MSVC (or download a verified binary), and bind its absolute path in PowerShell 7.3+:
