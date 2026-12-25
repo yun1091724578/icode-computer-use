@@ -3,7 +3,7 @@ name = "icode-computer-use"
 version = "0.1.0"
 description = "Pure-plugin OS desktop automation extension for iCode with 7 strongly-typed tools, compact UIA/AX observation, and single-file native helper."
 readme = "README.md"
-license = "Apache-2.0"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.14"
 dependencies = []

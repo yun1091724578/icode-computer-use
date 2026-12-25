@@ -1,7 +1,7 @@
 # iCode Computer-Use Plugin (`yun1091724578/computer-use`)
 
 [![CI](https://github.com/yun1091724578/icode-computer-use/actions/workflows/ci.yml/badge.svg)](https://github.com/yun1091724578/icode-computer-use/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC--1.0-orange.svg)](LICENSE)
 
 ## Quick Install via `icode plugin install`
 
