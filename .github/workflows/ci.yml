@@ -108,7 +108,9 @@ jobs:
           cargo clippy --locked --all-targets --manifest-path native/cua-helper/Cargo.toml -- -D warnings
           cargo test --locked --manifest-path native/cua-helper/Cargo.toml
 
-      - name: Build release helper binary
+      - name: Build release helper binary (static CRT, zero VC++ redist dependency)
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --locked --release --manifest-path native/cua-helper/Cargo.toml
 
       - name: Set up uv for wheel build verification

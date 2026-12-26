@@ -3,25 +3,43 @@
 [![CI](https://github.com/yun1091724578/icode-computer-use/actions/workflows/ci.yml/badge.svg)](https://github.com/yun1091724578/icode-computer-use/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MITNC--1.0-orange.svg)](LICENSE)
 
-## Quick Install via `icode plugin install`
+## Quick Install (Zero Rust / Zero Visual Studio Required)
 
-On Windows 10 or 11, Computer Use can read windows and control the desktop. Review the Python package and the native helper source before proceeding. Install the plugin directly from this Git repository, build the native helper with Rust + MSVC (or download a verified binary), and bind its absolute path in PowerShell 7.3+:
+On **Windows 10/11 (x64)**, the verified native helper (`icode-cua-helper.exe`, statically linked with zero Visual C++ Redistributable or Rust requirement) is bundled inside the plugin package and SHA-256 verified by iCode's plugin store.
+
+Install and attach to `Code` in **2 commands** (PowerShell):
 
 ```powershell
-# 1. Inspect and install directly from the Git repository (manifest lives at repo root)
-icode plugin inspect https://github.com/yun1091724578/icode-computer-use.git
-icode plugin install https://github.com/yun1091724578/icode-computer-use.git --scope workdir --inactive
+# 1. Install directly from GitHub (use --scope workdir instead of --scope user for project-only install)
+icode plugin install https://github.com/yun1091724578/icode-computer-use.git --scope user --inactive
 
-# 2. Build the standalone Windows native helper (requires Rust + MSVC toolchain)
+# 2. Attach to Code (no --bind-input needed; uses the bundled SHA-256-verified helper automatically)
+icode plugin configure yun1091724578/computer-use --scope user --consumer Code --attach extensions=extension/computer
+```
+
+> **No Git installed?** Install directly from the GitHub Release `.icode-plugin.zip` instead:
+> ```powershell
+> icode plugin install https://github.com/yun1091724578/icode-computer-use/releases/download/v0.1.0/icode-computer-use-v0.1.0.icode-plugin.zip --scope user --inactive
+> icode plugin configure yun1091724578/computer-use --scope user --consumer Code --attach extensions=extension/computer
+> ```
+
+Restart iCode (or run `/reload` in an open session). Ask Code to list windows with `computer_list_apps`, then inspect a specific window with `computer_observe` in `ui_tree` mode. Review requests to send input, change apps or use the clipboard. Run `computer_close` to release the desktop.
+
+Screenshots are saved locally. To also send them directly to a vision model, run `icode plugin configure yun1091724578/computer-use --scope user --set inline_screenshots=true` and reload. Screenshots can contain sensitive information. Close the tool before running `icode plugin disable yun1091724578/computer-use --scope user`.
+
+### Optional: Override with a Self-Built Native Helper (Developers)
+
+If you want to build `icode-cua-helper.exe` from Rust source yourself (requires Rust + MSVC or GNU toolchain) and override the bundled binary:
+
+```powershell
 git clone https://github.com/yun1091724578/icode-computer-use.git
 cargo build --locked --release --manifest-path .\icode-computer-use\native\cua-helper\Cargo.toml
 $helper = (Resolve-Path .\icode-computer-use\native\cua-helper\target\release\icode-cua-helper.exe).Path
-
-# 3. Bind helper path and attach the extension to Code
 $inputRef = 'helper=' + (ConvertTo-Json -Compress -InputObject $helper)
-icode plugin configure yun1091724578/computer-use --scope workdir --consumer Code --attach extensions=extension/computer --bind-input $inputRef
-icode plugin show yun1091724578/computer-use --scope workdir
+icode plugin configure yun1091724578/computer-use --scope user --consumer Code --attach extensions=extension/computer --bind-input $inputRef
 ```
+
+Only bind a trusted executable in a location protected from replacement; a manual `--bind-input helper=...` path override does not pin the binary contents (whereas the default bundled `exec/helper` resource is SHA-256 pinned in iCode's plugin tree).
 
 You can also validate, pack, or install from a clean local checkout (before running `cargo build`, or with `CARGO_TARGET_DIR` outside the checkout so build artifacts are not scanned):
 
@@ -30,10 +48,6 @@ icode plugin validate .
 icode plugin pack . --out ..\computer-use.icode-plugin.zip
 icode plugin install . --scope workdir --inactive
 ```
-
-Reload iCode in this directory. The attachment applies only to Code chat. Ask Code to list windows with `computer_list_apps`, then inspect a specific window with `computer_observe` in `ui_tree` mode. Review requests to send input, change apps or use the clipboard. Run `computer_close` to release the desktop.
-
-Only bind a trusted executable in a location protected from replacement; the path binding does not pin the binary contents. Screenshots are saved locally. To also send them directly to a vision model, run `icode plugin configure yun1091724578/computer-use --scope workdir --set inline_screenshots=true` and reload. Screenshots can contain sensitive information. Close the tool before running `icode plugin disable yun1091724578/computer-use --scope workdir`.
 
 The managed extension and the optional standalone wheel share the same implementation. Choose one per consumer to avoid tool name conflicts.
 

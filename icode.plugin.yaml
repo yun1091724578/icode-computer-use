@@ -1,12 +1,18 @@
 plugin_api: 1
 id: yun1091724578/computer-use
 name: Computer Use
-description: Observe and control Windows desktop applications with a separately built native helper.
+description: Observe and control Windows desktop applications with a bundled native helper.
 version: 0.1.0
+executable_files:
+  - bin/win-amd64/icode-cua-helper.exe
 settings:
   inline_screenshots: {type: boolean, default: false}
 inputs:
-  helper: {type: path, kind: file}
+  helper: {type: path, kind: file, optional: true}
+resources:
+  exec/helper:
+    variants:
+      - {os: windows, arch: amd64, path: bin/win-amd64/icode-cua-helper.exe}
 components:
   extension/computer:
     path: icode_computer_use
@@ -25,3 +31,7 @@ components:
         - computer_clipboard
         - computer_wait
         - computer_close
+bindings:
+  extension/computer:
+    resources:
+      helper: {ref: exec/helper}

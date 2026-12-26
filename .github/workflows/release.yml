@@ -11,11 +11,18 @@ permissions:
 
 jobs:
   build-and-release:
-    name: Build Windows Helper & Wheels
+    name: Build Windows Helper, Plugin Bundle & Wheels
     runs-on: windows-latest
     steps:
       - name: Checkout plugin repo
         uses: actions/checkout@v4
+
+      - name: Checkout upstream iCode host (for icode plugin pack)
+        uses: actions/checkout@v4
+        with:
+          repository: openJiuwen-ai/iCode
+          path: _icode_host
+          fetch-depth: 1
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -25,20 +32,43 @@ jobs:
         with:
           workspaces: native/cua-helper
 
-      - name: Build release Windows helper
+      - name: Build release Windows helper (static CRT, zero VC++ redist dependency)
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --locked --release --manifest-path native/cua-helper/Cargo.toml
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
 
-      - name: Build pure and bundled Windows wheels
+      - name: Build plugin ZIP bundle, wheels, and SHA256SUMS
         shell: pwsh
         run: |
           uv python install 3.14.10
+          Push-Location _icode_host
+          uv sync
+          Pop-Location
+
+          $tag = if ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}" } else { "v0.1.0-dev" }
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Copy-Item native/cua-helper/target/release/icode-cua-helper.exe dist/icode-cua-helper-win-x86_64.exe -Force
+
+          $builtExe = "native/cua-helper/target/release/icode-cua-helper.exe"
+          Copy-Item $builtExe "dist/icode-cua-helper-win-x86_64.exe" -Force
+
+          # Stage clean tracked tree with the freshly built static-CRT helper and pack deterministic .icode-plugin.zip
+          $stage = Join-Path $env:TEMP ("icode-cua-pack-" + [guid]::NewGuid().ToString("N").Substring(0,8))
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          git archive HEAD | tar -x -C $stage
+          New-Item -ItemType Directory -Path (Join-Path $stage "bin\win-amd64") -Force | Out-Null
+          Copy-Item $builtExe (Join-Path $stage "bin\win-amd64\icode-cua-helper.exe") -Force
+          $bundleZip = (Resolve-Path "dist").Path + "\icode-computer-use-$tag.icode-plugin.zip"
+          uv run --project _icode_host --no-sync icode plugin validate $stage
+          uv run --project _icode_host --no-sync icode plugin pack $stage --out $bundleZip
+          Remove-Item $stage -Recurse -Force
+
+          # Build pure-Python and self-contained Windows wheels
           uv run --no-project --python 3.14.10 python scripts/build_wheel.py --out-dir dist
           uv run --no-project --python 3.14.10 python scripts/build_wheel.py --bundle-helper --helper dist/icode-cua-helper-win-x86_64.exe --platform-tag win_amd64 --out-dir dist
+
           $lines = Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
@@ -59,6 +89,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ github.ref_name }}"
-          gh release create $tag dist/icode-cua-helper-win-x86_64.exe dist/*.whl dist/SHA256SUMS.txt `
+          gh release create $tag `
+            "dist/icode-computer-use-$tag.icode-plugin.zip" `
+            dist/icode-cua-helper-win-x86_64.exe `
+            dist/*.whl `
+            dist/SHA256SUMS.txt `
             --title "icode-computer-use $tag" `
             --generate-notes

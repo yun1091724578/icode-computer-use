@@ -1662,3 +1662,42 @@ async def test_empty_new_field_name_never_dispatches_write_to_new_reference_fiel
     assert err.value.code == ("bad_request" if explicit_empty_new_name else "blocked")
     assert drv.act_calls == []
     await computer_close(ctx)
+
+
+def test_managed_binding_uses_bundled_helper_resource_and_allows_input_override(tmp_path: Path) -> None:
+    from icode_computer_use import adapter
+
+    bundled = (tmp_path / "bundled" / "icode-cua-helper.exe").resolve()
+    override = (tmp_path / "custom" / "icode-cua-helper.exe").resolve()
+
+    # 1. Bundled exec/helper resource resolves automatically with zero manual --bind-input.
+    ctx_bundled = ToolContext.for_testing(
+        tmp_path,
+        binding_id="b-1",
+        resources={"helper": bundled},
+        session_id="s-res",
+        invocation_type="turn",
+    )
+    assert adapter._owner(ctx_bundled).helper_path == str(bundled)
+
+    # 2. Explicit --bind-input helper=... overrides the bundled resource.
+    ctx_override = ToolContext.for_testing(
+        tmp_path,
+        binding_id="b-1",
+        resources={"helper": bundled},
+        inputs={"helper": str(override)},
+        session_id="s-res",
+        invocation_type="turn",
+    )
+    assert adapter._owner(ctx_override).helper_path == str(override)
+
+    # 3. Missing both bundled resource and input override fails closed.
+    ctx_missing = ToolContext.for_testing(
+        tmp_path,
+        binding_id="b-1",
+        session_id="s-res",
+        invocation_type="turn",
+    )
+    with pytest.raises(p.ComputerError) as err:
+        adapter._owner(ctx_missing)
+    assert err.value.code == "unavailable"

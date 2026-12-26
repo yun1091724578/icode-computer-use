@@ -101,6 +101,11 @@ def _tool_errors() -> Generator[None]:
 
 def _owner(ctx: ToolContext) -> Owner:
     helper = str(ctx.inputs.get("helper") or "")
+    if not helper and ctx.binding_id is not None:
+        try:
+            helper = str(ctx.resource_path("helper"))
+        except KeyError:
+            helper = ""
     if ctx.binding_id is not None and (not Path(helper).is_absolute() or Path(helper).suffix.lower() != ".exe"):
         raise p.ComputerError("unavailable", "Bind the absolute path to the trusted Windows helper executable.")
     return resolve_owner(
