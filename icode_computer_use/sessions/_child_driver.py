@@ -313,13 +313,11 @@ class ChildSessionDriver:
         *,
         block_system_input: bool = False,
         track_refs: tuple[str, ...] = (),
-        require_full_refresh: bool = False,
     ) -> p.ActionOutcome:
         return await self._bridge.act(
             steps,
             block_system_input=block_system_input,
             track_refs=track_refs,
-            require_full_refresh=require_full_refresh,
         )
 
     async def app(

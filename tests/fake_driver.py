@@ -65,7 +65,6 @@ class FakeDriver:
         self.close_calls = 0
         self.terminate_calls = 0
         self.act_calls: list[tuple[tuple[NormalizedStep, ...], bool]] = []
-        self.act_require_full_refresh: list[bool] = []
 
         self._win = WindowInfo(
             window_id="w:1001",
@@ -168,11 +167,9 @@ class FakeDriver:
         *,
         block_system_input: bool = False,
         track_refs: tuple[str, ...] = (),
-        require_full_refresh: bool = False,
     ) -> ActionOutcome:
         self._require_open()
         self.act_calls.append((tuple(steps), block_system_input))
-        self.act_require_full_refresh.append(require_full_refresh)
         reports: list[StepReport] = []
         stop_reason = ""
         warning = ""

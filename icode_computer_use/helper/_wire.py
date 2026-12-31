@@ -54,7 +54,6 @@ CAPABILITIES = (
     "match_role",
     "delta_view",
     "live_guard",
-    "local_refresh",
     "checkpoint",
     "ref_check",
     "event_wait",
@@ -165,7 +164,6 @@ def parse_reply(reply: Mapping[str, Any], method: str) -> dict[str, Any]:
 def hello_params(config: Any) -> dict[str, Any]:
     return {
         "allow_elevated": config.allow_elevated,
-        "local_refresh": config.local_refresh and config.incremental,
         "allow_agent_host": config.allow_agent_host,
         "blocked_apps": sorted(config.blocked_apps),
         "allowed_apps": sorted(config.allowed_apps),
@@ -389,7 +387,10 @@ def parse_state(raw: Any, *, baseline: DesktopState | None = None) -> DesktopSta
     notes = tuple(str(n) for n in raw.get("observation_notes", ()) if n)
     targets = {e.window_id for e in elements}
     refresh = str(raw.get("refresh", ""))
-    local_refresh = bool(raw.get("local_refresh", False)) or refresh.startswith("local:")
+    truncated = int(raw.get("truncated_elements", 0))
+    # Fail closed if an older helper ever reports a legacy local refresh state.
+    if bool(raw.get("local_refresh", False)) or refresh.startswith("local:"):
+        truncated = max(truncated, 1)
     return DesktopState(
         target_window_id=str(raw.get("target_window_id") or (targets.pop() if len(targets) == 1 else "")),
         platform=str(raw.get("platform", "")),
@@ -398,10 +399,9 @@ def parse_state(raw: Any, *, baseline: DesktopState | None = None) -> DesktopSta
         windows=windows,
         elements=elements,
         refresh=refresh,
-        local_refresh=local_refresh,
         delta_from=baseline.view_id if baseline and reused else "",
         reused=reused,
-        truncated_elements=int(raw.get("truncated_elements", 0)),
+        truncated_elements=truncated,
         observation_notes=notes,
         permission_ok=bool(raw.get("permission_ok", True)),
         permission_hint=str(raw.get("permission_hint", "")),

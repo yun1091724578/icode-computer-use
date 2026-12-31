@@ -190,7 +190,6 @@ class ComputerConfig:
     block_system_input: bool = False
     semantic_continuation: bool = False
     incremental: bool = False
-    local_refresh: bool = False
     guarded_actions: frozenset[str] = frozenset()
     required_checks: frozenset[str] = frozenset()
     allow_elevated: bool = False
@@ -261,7 +260,6 @@ class ComputerConfig:
             helper_path=source.get(_ENV_PREFIX + "HELPER", "").strip(),
             required_checks=_split_csv(source.get(_ENV_PREFIX + "REQUIRED_CHECKS", "")),
             guarded_actions=_split_csv(source.get(_ENV_PREFIX + "GUARDED_ACTIONS", "")),
-            local_refresh=flag("LOCAL_REFRESH", False, fail_closed=False),
             incremental=flag("INCREMENTAL", False, fail_closed=False),
             semantic_continuation=flag("SEMANTIC_CONTINUATION", False, fail_closed=False),
             block_system_input=flag("BLOCK_SYSTEM_INPUT", defaults.block_system_input, fail_closed=True),

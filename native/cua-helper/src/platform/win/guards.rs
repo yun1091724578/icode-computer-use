@@ -41,7 +41,7 @@ pub(super) fn invoke(
         return Err(blocked());
     }
     unsafe {
-        let invoke = gate.read(button.invoke_pattern())?.ok_or_else(blocked)?;
+        let invoke = button.query_invoke_pattern(gate)?.ok_or_else(blocked)?;
         for guard in &step.guards {
             let control = view.refs.get(&guard.reference).ok_or_else(blocked)?;
             if (button.hwnd, button.pid, button.process_create_time)
@@ -65,11 +65,11 @@ pub(super) fn invoke(
                     {
                         return Err(blocked());
                     }
-                    let pattern = gate.read(control.value_pattern())?.ok_or_else(blocked)?;
+                    let pattern = control.query_value_pattern(gate)?.ok_or_else(blocked)?;
                     gate.read(pattern.CurrentValue())?.map_err(|_| blocked())? == expected.as_str()
                 }
                 (None, Some(expected)) => {
-                    let pattern = gate.read(control.toggle_pattern())?.ok_or_else(blocked)?;
+                    let pattern = control.query_toggle_pattern(gate)?.ok_or_else(blocked)?;
                     gate.read(super::uia::checked(&pattern))? == Some(expected)
                 }
                 _ => false,

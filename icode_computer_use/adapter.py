@@ -422,12 +422,7 @@ async def computer_act(
             validated, before, registry.config, require, expect, checkpoint, frame_id, view_id=view_id
         )
         block_hid = registry.config.block_system_input or bool(checkpoint)
-        if plan.checks or checkpoint:
-            result = await driver.act(
-                plan.steps, track_refs=plan.track_refs, block_system_input=block_hid, require_full_refresh=True
-            )
-        else:
-            result = await driver.act(plan.steps, track_refs=plan.track_refs, block_system_input=block_hid)
+        result = await driver.act(plan.steps, track_refs=plan.track_refs, block_system_input=block_hid)
         return verify_outcome(plan.checks, before, result)
 
     return await _action_tool(ctx, "computer_act", _act, screenshot)

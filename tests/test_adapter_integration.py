@@ -846,13 +846,11 @@ async def test_post_action_cleanup_failure_preserves_verified_checks_and_strips_
             *,
             block_system_input: bool = False,
             track_refs: tuple[str, ...] = (),
-            require_full_refresh: bool = False,
         ) -> p.ActionOutcome:
             res = await super().act(
                 steps,  # type: ignore[arg-type]
                 block_system_input=block_system_input,
                 track_refs=track_refs,
-                require_full_refresh=require_full_refresh,
             )
             submitted = p.UiElement(
                 "e99",
@@ -908,13 +906,11 @@ async def test_post_action_cleanup_failure_with_screenshot_omits_dead_frame_id(t
             *,
             block_system_input: bool = False,
             track_refs: tuple[str, ...] = (),
-            require_full_refresh: bool = False,
         ) -> p.ActionOutcome:
             res = await super().act(
                 steps,
                 block_system_input=block_system_input,
                 track_refs=track_refs,
-                require_full_refresh=require_full_refresh,
             )
             submitted = p.UiElement(
                 "e99",
@@ -995,7 +991,6 @@ async def test_release_failure_surfaces_cleanup_warning_across_error_preflight_a
             *,
             block_system_input: bool = False,
             track_refs: tuple[str, ...] = (),
-            require_full_refresh: bool = False,
         ) -> p.ActionOutcome:
             if path_kind == "op_raises_error":
                 raise p.ComputerError("blocked", "Action blocked by native policy.")
@@ -1014,7 +1009,6 @@ async def test_release_failure_surfaces_cleanup_warning_across_error_preflight_a
                 steps,
                 block_system_input=block_system_input,
                 track_refs=track_refs,
-                require_full_refresh=require_full_refresh,
             )
             return replace(res, state=replace(res.state, view_id="post-ok"))
 
@@ -1086,7 +1080,6 @@ async def test_long_errors_and_rewraps_preserve_cleanup_warning_within_budget(tm
             *,
             block_system_input: bool = False,
             track_refs: tuple[str, ...] = (),
-            require_full_refresh: bool = False,
         ) -> p.ActionOutcome:
             if case == "long_blocked":
                 raise p.ComputerError("blocked", f"Policy detail: {long_detail}")
@@ -1162,76 +1155,6 @@ async def test_clipboard_post_op_disconnect_warns_and_preserves_result(
     await computer_close(ctx)
 
 
-async def test_local_refresh_rejected_for_expect_and_full_refresh_requested(tmp_path: Path) -> None:
-    """local_refresh baseline blocks expect pre-dispatch (0 calls); expect/checkpoint sets require_full_refresh=True."""
-
-    class _RefreshDriver(FakeDriver):
-        return_local_after = False
-
-        async def act(
-            self,
-            steps: Sequence[p.NormalizedStep],
-            *,
-            block_system_input: bool = False,
-            track_refs: tuple[str, ...] = (),
-            require_full_refresh: bool = False,
-        ) -> p.ActionOutcome:
-            res = await super().act(
-                steps,
-                block_system_input=block_system_input,
-                track_refs=track_refs,
-                require_full_refresh=require_full_refresh,
-            )
-            receipt = p.UiElement("e99", "text", "Submitted 77", bounds=p.Bounds(10, 20, 120, 24), window_id="w:1001")
-            state = replace(
-                res.state,
-                target_window_id="w:1001",
-                elements=(*res.state.elements, receipt),
-                refresh="local:1/3 events=1" if self.return_local_after else "full:3",
-                local_refresh=self.return_local_after,
-            )
-            return replace(res, state=state)
-
-    drv = _RefreshDriver()
-    drv._state = replace(drv._state, target_window_id="w:1001", view_id="v1")
-    configure_driver_factory(
-        lambda *_: drv, ComputerConfig(lease_dir=str(tmp_path / "lease-lr"), session_idle_seconds=0.0)
-    )
-    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id="s-lr", invocation_type="turn")
-    await computer_list_apps(ctx)
-
-    # 1. Baseline marked local_refresh=True rejects expect pre-dispatch with 0 driver calls.
-    drv._state = replace(drv._state, local_refresh=True, refresh="local:1/2 events=1")
-    with pytest.raises(ToolError) as blocked:
-        await computer_act(ctx, [{"op": "click", "ref": "e2"}], expect=[{"role": "text", "new_text": "Submitted"}])
-    assert blocked.value.code == "blocked"
-    assert len(drv.act_calls) == 0
-
-    # 2. Full baseline: act without expect/checkpoint sends require_full_refresh=False;
-    #    act with expect or checkpoint sends require_full_refresh=True.
-    drv._state = replace(drv._state, local_refresh=False, refresh="full:2", view_id="v1")
-    await computer_act(ctx, [{"op": "click", "ref": "e2"}])
-    assert drv.act_require_full_refresh[-1] is False
-
-    verified_out = await computer_act(
-        ctx, [{"op": "click", "ref": "e2"}], expect=[{"role": "text", "new_text": "Submitted"}]
-    )
-    assert drv.act_require_full_refresh[-1] is True
-    assert "checks=verified" in verified_out and "effect=checks_verified" in verified_out
-
-    await computer_act(ctx, [{"op": "click", "ref": "e2"}], checkpoint="Ready", view_id="v1")
-    assert drv.act_require_full_refresh[-1] is True
-
-    # 3. If a driver still returns local_refresh=True after act, verify_outcome refuses to verify.
-    drv.return_local_after = True
-    unverified_out = await computer_act(
-        ctx, [{"op": "click", "ref": "e2"}], expect=[{"role": "text", "new_text": "Submitted"}]
-    )
-    assert "checks=unavailable" in unverified_out and "effect=unknown" in unverified_out
-    assert "checks_verified" not in unverified_out
-    await computer_close(ctx)
-
-
 @pytest.mark.parametrize("refuse_close", [False, True])
 async def test_action_followup_screenshot_timeout_preserves_result_and_cleanup_lease_status(
     tmp_path: Path, refuse_close: bool
@@ -1259,13 +1182,11 @@ async def test_action_followup_screenshot_timeout_preserves_result_and_cleanup_l
             *,
             block_system_input: bool = False,
             track_refs: tuple[str, ...] = (),
-            require_full_refresh: bool = False,
         ) -> p.ActionOutcome:
             res = await super().act(
                 steps,
                 block_system_input=block_system_input,
                 track_refs=track_refs,
-                require_full_refresh=require_full_refresh,
             )
             return replace(res, state=replace(res.state, target_window_id="w:1001", view_id="v2"))
 

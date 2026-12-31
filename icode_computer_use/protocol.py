@@ -174,7 +174,6 @@ class DesktopState:
     input_mode: str = ""
     capabilities: tuple[str, ...] = ()
     refresh: str = ""
-    local_refresh: bool = False
     guarded_actions: frozenset[str] = frozenset()
     required_checks: frozenset[str] = frozenset()
     delta_from: str = ""
@@ -349,7 +348,6 @@ class ComputerDriver(Protocol):
         *,
         block_system_input: bool = False,
         track_refs: tuple[str, ...] = (),
-        require_full_refresh: bool = False,
     ) -> ActionOutcome: ...
     async def app(
         self, *, action: AppAction, app_id: str = "", window_id: str = "", app_name: str = ""

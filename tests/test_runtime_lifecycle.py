@@ -216,12 +216,11 @@ async def test_lease_rejects_directory_junction_and_release_failure_adds_warning
 
     # Helper disconnecting AFTER act() returns and BEFORE _release_after_act runs MUST also warn and strip dead refs.
     class _DisconnectAfterActDriver(FakeDriver):
-        async def act(self, steps, *, block_system_input=False, track_refs=(), require_full_refresh=False):  # type: ignore[override]
+        async def act(self, steps, *, block_system_input=False, track_refs=()):  # type: ignore[override]
             res = await super().act(
                 steps,
                 block_system_input=block_system_input,
                 track_refs=track_refs,
-                require_full_refresh=require_full_refresh,
             )
             self._open = False
             if self._on_disconnect is not None:

@@ -83,7 +83,6 @@ async def run(mode: str, sessions: Path, *, fixed_path: bool = False, model: str
                     ICODE_CUA_ALLOWED_APPS="python",
                     ICODE_CUA_SEMANTIC_CONTINUATION="true",
                     ICODE_CUA_INCREMENTAL="true" if guarded else mode,
-                    ICODE_CUA_LOCAL_REFRESH="true" if natural or mode in {"local", "staged"} else "false",
                     ICODE_CUA_REQUIRED_CHECKS="edit.value,checkbox.checked" if guarded else "",
                     ICODE_CUA_GUARDED_ACTIONS="Submit Order" if guarded else "",
                     PYTHONUTF8="1",

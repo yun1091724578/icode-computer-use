@@ -6,7 +6,6 @@ mod events;
 mod guards;
 mod input;
 mod polling;
-mod refresh;
 use polling::sleep_cancellable;
 mod target;
 mod transitions;
@@ -16,7 +15,6 @@ mod windows_util;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
@@ -611,7 +609,12 @@ fn focus_element_strict(
             format!("UIA SetFocus failed for control {ref_id}."),
         ));
     }
-    thread::sleep(Duration::from_millis(20));
+    if sleep_cancellable(20, gate.cancel) {
+        return Err(HelperError::new(
+            "unavailable",
+            "Focus cancelled in flight.",
+        ));
+    }
     if !foreground_root_matches(stored.hwnd) || !has_keyboard_focus(stored) {
         return Err(HelperError::new(
             "occluded",
@@ -660,8 +663,6 @@ impl InputBaseline {
 pub struct PlatformBackend {
     // Field drop order invariant: ``refs`` holds COM ``IUIAutomationElement`` pointers and MUST drop
     // BEFORE ``uia`` drops ``ComGuard`` (CoUninitialize)!
-    local_refresh: bool,
-    watch: Option<events::Watch>,
     view: PublishedView,
     input: InputController,
     frame_pending: Option<CapturedFrame>,
@@ -684,27 +685,6 @@ fn adopt_wait_target(last: &mut Option<WindowInfo>, matched: &WindowInfo) -> boo
         .is_none_or(|previous| !previous.window_id.eq_ignore_ascii_case(&matched.window_id));
     *last = Some(matched.clone());
     switched
-}
-
-// Local refresh skips UIA reads for unchanged static labels, so it must be disabled
-// whenever verification (expect/checkpoint/track_refs) requires a fresh complete sample,
-// or when an expand/collapse step may have added or removed child subtrees.
-fn can_attempt_local_refresh(
-    params: &ActParams,
-    stop_reason: &str,
-    warning: &str,
-    baseline_empty: bool,
-    hid_engaged: bool,
-    structural_change: bool,
-) -> bool {
-    !params.require_full_refresh
-        && params.track_refs.is_empty()
-        && !params.steps.iter().any(|s| s.checkpoint)
-        && stop_reason.is_empty()
-        && warning.is_empty()
-        && !baseline_empty
-        && !hid_engaged
-        && !structural_change
 }
 
 fn refresh_wait_target(hwnd: HWND, fallback: WindowInfo) -> WindowInfo {
@@ -937,7 +917,6 @@ impl PlatformBackend {
             let mut child = launch_app(&resolved_exe, gate)?;
             self.view.invalidate();
             self.last_target_window = None;
-            self.watch = None;
             let deadline = Instant::now() + Duration::from_secs(2);
             // A process handle keeps the launched PID reserved. Never infer a
             // hand-off by name, foreground order, or a newly visible title.
@@ -1078,8 +1057,6 @@ impl PlatformBackend {
         enable_dpi_awareness();
         let uia = UiaContext::new()?;
         Ok(Self {
-            local_refresh: false,
-            watch: None,
             view: PublishedView::default(),
             input: InputController::new(),
             frame_pending: None,
@@ -1113,7 +1090,6 @@ impl PlatformBackend {
 
     fn invalidate_observation(&mut self) {
         self.view.invalidate();
-        self.watch = None;
         self.frame_pending = None;
     }
 
@@ -1163,7 +1139,6 @@ impl PlatformBackend {
             display: get_display_info(),
             active_window,
             refresh: String::new(),
-            local_refresh: false,
             target_window_id: String::new(),
             windows,
             elements: Vec::new(),
@@ -1268,10 +1243,6 @@ impl PlatformBackend {
         let limits = requested.unwrap_or_else(|| self.view.limits_for(&win_info.window_id));
         state.target_window_id = win_info.window_id.clone();
         self.last_target_window = Some(win_info.clone());
-        self.watch = None;
-        if self.local_refresh {
-            self.watch = events::Watch::start(win_info.pid, &win_info.window_id);
-        }
         match self.uia.sample_window(hwnd, &win_info, limits, cancel) {
             Ok(sample) => {
                 state.truncated_elements = sample.truncated;
@@ -1319,19 +1290,10 @@ impl PlatformBackend {
             ));
         }
         let limits = self.view.limits_for(&target.window_id);
-        let existing = self
-            .watch
-            .as_ref()
-            .filter(|w| w.window_id.eq_ignore_ascii_case(&target.window_id));
-        let temporary = if self.watch.is_none() {
-            events::Watch::start(pid, &target.window_id)
-        } else {
-            None
-        };
-        let watch = existing.or(temporary.as_ref());
+        let watch = events::Watch::start(pid);
         let mut wakes = 0;
         loop {
-            let version = watch.map(events::Watch::version);
+            let version = watch.as_ref().map(events::Watch::version);
             if !verify_window_identity(hwnd, pid, created) {
                 return Err(HelperError::new("not_found", "Text wait target changed."));
             }
@@ -1350,7 +1312,7 @@ impl PlatformBackend {
                     ),
                 ));
             }
-            if let (Some(w), Some(v)) = (watch, version) {
+            if let (Some(w), Some(v)) = (watch.as_ref(), version) {
                 wakes += usize::from(w.wait_change(v, remaining, cancel));
             } else {
                 sleep_cancellable(remaining.as_millis().clamp(1, 120) as u64, cancel);
@@ -1619,7 +1581,6 @@ impl PlatformBackend {
                     )
                     .map_err(map_err)?;
                 if adopt_wait_target(&mut self.last_target_window, &target) {
-                    self.watch = None;
                     self.frame_pending = None;
                 }
                 let resolved = if step.checkpoint {
@@ -1769,7 +1730,7 @@ impl PlatformBackend {
                     if block_system_input {
                         return Err(make_err(
                             "blocked",
-                            "Element does not expose UIA InvokePattern and system HID input is disabled.",
+                            "Element does not expose a direct UIA click pattern and system HID input is disabled.",
                         ));
                     }
                     // Focus first, then relocate live bounds + confirm UIA hit-test before HID fallback
@@ -2027,7 +1988,6 @@ impl PlatformBackend {
 
 impl DesktopPlatform for PlatformBackend {
     fn hello(&mut self, params: &HelloParams) -> Result<DesktopState, HelperError> {
-        self.local_refresh = params.local_refresh;
         self.policy.update(params);
         let windows = self.visible_windows();
         Ok(self.base_state(windows))
@@ -2460,40 +2420,10 @@ impl DesktopPlatform for PlatformBackend {
                 tracked.push((step.ref_id.clone(), field.clone()));
             }
         }
-        let structural_change = reports
-            .iter()
-            .any(|r| matches!(r.detail.as_str(), "uia_expand" | "uia_collapse"));
-        let local = if can_attempt_local_refresh(
-            params,
-            &stop_reason,
-            &warning,
-            baseline.is_empty(),
-            self.input.is_hid_engaged(),
-            structural_change,
-        ) && let Some(watch) = self.watch.as_mut()
-            && let Some(target) = self.last_target_window.as_ref()
-            && let Some((hwnd, pid, created)) = parse_window_token(&target.window_id)
-            && verify_window_identity(hwnd, pid, created)
-            && let Some(current) =
-                window_info_for_hwnd(hwnd, foreground_hwnd().unwrap_or_default(), false)
-            && current.bounds == target.bounds
-            && self.policy.check_window_allowed(&current).is_ok()
-        {
-            refresh::local(watch, &self.view, &self.uia, &current, &baseline, cancel)
-        } else {
-            None
-        };
         // Skip expensive post-act UIA walk when cancelled so shutdown settles promptly!
         let mut state = if cancel.load(Ordering::SeqCst) {
             self.invalidate_observation();
             self.base_state(Vec::new())
-        } else if let Some((sample, reads, hits)) = local {
-            let mut state = self.base_state(self.visible_windows());
-            state.target_window_id = baseline[0].window_id.clone();
-            state.elements = self.view.publish(sample, &state.target_window_id);
-            state.refresh = format!("local:{reads}/{} events={hits}", baseline.len());
-            state.local_refresh = true;
-            state
         } else if let Some(target) = self.last_target_window.as_ref() {
             let (target_app, target_win) = (target.app_id.clone(), target.window_id.clone());
             self.observe_state(&target_app, &target_win, None, false, cancel)
@@ -2670,7 +2600,6 @@ impl DesktopPlatform for PlatformBackend {
                         state.target_window_id = target.window_id.clone();
                         self.last_target_window = Some(target);
                         state.truncated_elements = sample.truncated;
-                        self.watch = None;
                         state.elements = self.view.publish(sample, &state.target_window_id);
                         return Ok(AppActionResult {
                             state,
@@ -3044,7 +2973,6 @@ mod tests {
     fn policy_guard_fails_closed_on_empty_token_and_enforces_exact_allowlist() {
         let mut guard = PolicyGuard::default();
         guard.update(&HelloParams {
-            local_refresh: false,
             allow_elevated: false,
             allow_agent_host: false,
             blocked_apps: vec!["1password".into(), "sh".into(), "cmd".into()],
@@ -3084,7 +3012,6 @@ mod tests {
 
         let mut block_only = PolicyGuard::default();
         block_only.update(&HelloParams {
-            local_refresh: false,
             allow_elevated: false,
             allow_agent_host: false,
             blocked_apps: vec!["sh".into()],
@@ -3137,7 +3064,6 @@ mod tests {
         // Hotkey alias canonicalization parity across all 8 input.rs::parse_vk alias pairs.
         let mut alias_guard = PolicyGuard::default();
         alias_guard.update(&HelloParams {
-            local_refresh: false,
             allow_elevated: false,
             allow_agent_host: false,
             blocked_apps: vec![],
@@ -3279,7 +3205,6 @@ mod tests {
         ancestors.insert(7777);
         let mut guard = PolicyGuard::with_host_ancestors(ancestors);
         guard.update(&HelloParams {
-            local_refresh: false,
             allow_elevated: false,
             allow_agent_host: false,
             blocked_apps: vec![],
@@ -3316,7 +3241,6 @@ mod tests {
 
         // Explicit test override allow_agent_host=true unlocks host window.
         guard.update(&HelloParams {
-            local_refresh: false,
             allow_elevated: false,
             allow_agent_host: true,
             blocked_apps: vec![],
@@ -3396,6 +3320,8 @@ mod tests {
                     process_create_time: 17,
                     element: root.clone(),
                     published_click_route: uia::PublishedClickRoute::Other,
+                    published_has_value: false,
+                    published_read_only: false,
                 },
             );
             b.last_target_window = Some(WindowInfo {
@@ -3502,6 +3428,8 @@ mod tests {
                     process_create_time: 17,
                     element: root.clone(),
                     published_click_route: uia::PublishedClickRoute::Other,
+                    published_has_value: false,
+                    published_read_only: false,
                 },
             ));
         }
@@ -4149,71 +4077,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(tk.code, "human_takeover");
-    }
-
-    #[test]
-    fn local_refresh_is_skipped_when_require_full_refresh_or_checkpoint_is_set() {
-        let make_params = |require_full_refresh: bool, checkpoint: bool| -> ActParams {
-            serde_json::from_value(serde_json::json!({
-                "steps": [{"op": "click", "ref": "e1", "checkpoint": checkpoint}],
-                "require_full_refresh": require_full_refresh
-            }))
-            .expect("parse ActParams")
-        };
-
-        let plain = make_params(false, false);
-        assert!(can_attempt_local_refresh(
-            &plain, "", "", false, false, false
-        ));
-        assert!(!can_attempt_local_refresh(
-            &plain,
-            "step_failed",
-            "",
-            false,
-            false,
-            false
-        ));
-        assert!(!can_attempt_local_refresh(
-            &plain, "", "warn", false, false, false
-        ));
-        assert!(!can_attempt_local_refresh(
-            &plain, "", "", true, false, false
-        ));
-        assert!(!can_attempt_local_refresh(
-            &plain, "", "", false, true, false
-        ));
-        assert!(!can_attempt_local_refresh(
-            &plain, "", "", false, false, true
-        ));
-
-        let full_required = make_params(true, false);
-        assert!(!can_attempt_local_refresh(
-            &full_required,
-            "",
-            "",
-            false,
-            false,
-            false
-        ));
-
-        let checkpointed = make_params(false, true);
-        assert!(!can_attempt_local_refresh(
-            &checkpointed,
-            "",
-            "",
-            false,
-            false,
-            false
-        ));
-
-        let tracked: ActParams = serde_json::from_value(serde_json::json!({
-            "steps": [{"op": "click", "ref": "e1"}],
-            "track_refs": ["e1"]
-        }))
-        .expect("parse ActParams");
-        assert!(!can_attempt_local_refresh(
-            &tracked, "", "", false, false, false
-        ));
     }
 
     #[test]

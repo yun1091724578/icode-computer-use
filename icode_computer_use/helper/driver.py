@@ -399,7 +399,6 @@ class HelperDriver:
         *,
         block_system_input: bool = False,
         track_refs: tuple[str, ...] = (),
-        require_full_refresh: bool = False,
     ) -> p.ActionOutcome:
         baseline = self._state if self._config.incremental else None
         had_target = bool(self._state and self._state.target_window_id)
@@ -414,7 +413,6 @@ class HelperDriver:
                 or bool(self._config.guarded_actions),
                 "semantic_continuation": self._config.semantic_continuation,
                 "allow_elevated": self._config.allow_elevated,
-                "require_full_refresh": require_full_refresh,
             },
         )
         outcome = w.parse_batch(res, p.DesktopState(), steps)

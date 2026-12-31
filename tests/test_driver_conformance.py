@@ -346,7 +346,6 @@ async def test_real_helper_delayed_creation_and_verified_identity(tmp_path: Path
         helper_path=str(_require_real_helper()),
         block_system_input=True,
         semantic_continuation=True,
-        local_refresh=True,
         incremental=True,
     )
     driver = HelperDriver(Owner(("new-field", "session", ""), "session", 0.0), cfg)
