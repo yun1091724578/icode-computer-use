@@ -9,8 +9,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     self as access, CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
-    IUIAutomationValuePattern,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
 };
 use windows::core::BSTR;
 
@@ -45,12 +45,23 @@ impl Drop for ComGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PublishedClickRoute {
+    #[default]
+    Other,
+    Invoke,
+    Toggle,
+    Select,
+    Expand,
+}
+
 #[derive(Clone)]
 pub struct StoredRef {
     pub hwnd: HWND,
     pub pid: u32,
     pub process_create_time: u64,
     pub element: IUIAutomationElement,
+    pub published_click_route: PublishedClickRoute,
 }
 
 #[derive(Clone, Copy)]
@@ -251,11 +262,13 @@ impl UiaContext {
                 access::UIA_ValueValuePropertyId,
                 access::UIA_ToggleToggleStatePropertyId,
                 access::UIA_SelectionItemIsSelectedPropertyId,
+                access::UIA_ExpandCollapseExpandCollapseStatePropertyId,
                 access::UIA_ValueIsReadOnlyPropertyId,
                 access::UIA_IsInvokePatternAvailablePropertyId,
                 access::UIA_IsValuePatternAvailablePropertyId,
                 access::UIA_IsTogglePatternAvailablePropertyId,
                 access::UIA_IsSelectionItemPatternAvailablePropertyId,
+                access::UIA_IsExpandCollapsePatternAvailablePropertyId,
             ] {
                 cache_req.AddProperty(prop).map_err(|e| {
                     HelperError::new(
@@ -551,6 +564,11 @@ impl UiaContext {
             };
             let has_value =
                 Self::cached_bool(el, access::UIA_IsValuePatternAvailablePropertyId, sample);
+            let has_expand = Self::cached_bool(
+                el,
+                access::UIA_IsExpandCollapsePatternAvailablePropertyId,
+                sample,
+            ) && classify_expand_state(Self::cached_expand_state(el, sample)).1;
             let has_any_pattern = has_value
                 || Self::cached_bool(el, access::UIA_IsInvokePatternAvailablePropertyId, sample)
                 || Self::cached_bool(el, access::UIA_IsTogglePatternAvailablePropertyId, sample)
@@ -558,9 +576,24 @@ impl UiaContext {
                     el,
                     access::UIA_IsSelectionItemPatternAvailablePropertyId,
                     sample,
-                );
+                )
+                || has_expand;
             let is_password = sample.optional_bool(el.CachedIsPassword()).unwrap_or(true);
             is_structural_wrapper(ctrl_type.0, has_any_pattern, is_password, has_children)
+        }
+    }
+
+    unsafe fn cached_expand_state(el: &IUIAutomationElement, sample: &mut Sample) -> Option<i32> {
+        unsafe {
+            // Pass ignoredefaultvalue=true so missing properties do not coerce to LeafNode (3).
+            let value = sample.required(el.GetCachedPropertyValueEx(
+                access::UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                true,
+            ))?;
+            if value.as_raw().Anonymous.Anonymous.vt != windows::Win32::System::Variant::VT_I4.0 {
+                return None;
+            }
+            i32::try_from(&value).ok()
         }
     }
 
@@ -628,9 +661,26 @@ impl UiaContext {
                 "[PASSWORD]".to_string()
             };
 
+            let has_invoke =
+                Self::cached_bool(el, access::UIA_IsInvokePatternAvailablePropertyId, sample);
             let has_toggle =
                 Self::cached_bool(el, access::UIA_IsTogglePatternAvailablePropertyId, sample);
-            let has_control_pattern = has_value || has_toggle;
+            let has_select = Self::cached_bool(
+                el,
+                access::UIA_IsSelectionItemPatternAvailablePropertyId,
+                sample,
+            );
+            let has_expand_pattern = Self::cached_bool(
+                el,
+                access::UIA_IsExpandCollapsePatternAvailablePropertyId,
+                sample,
+            );
+            let (expand_label, can_expand) = if has_expand_pattern {
+                classify_expand_state(Self::cached_expand_state(el, sample))
+            } else {
+                (None, false)
+            };
+            let has_control_pattern = has_value || has_toggle || can_expand;
             if !is_interactive_control(ctrl_type.0)
                 && !has_control_pattern
                 && name.is_empty()
@@ -662,7 +712,7 @@ impl UiaContext {
             }
 
             let mut patterns = Vec::new();
-            if Self::cached_bool(el, access::UIA_IsInvokePatternAvailablePropertyId, sample) {
+            if has_invoke {
                 patterns.push("invoke".to_string());
             }
             if has_value {
@@ -686,11 +736,7 @@ impl UiaContext {
                     .into(),
                 );
             }
-            if Self::cached_bool(
-                el,
-                access::UIA_IsSelectionItemPatternAvailablePropertyId,
-                sample,
-            ) {
+            if has_select {
                 patterns.push("select".to_string());
                 if let Some(selected) = sample
                     .required(
@@ -701,12 +747,32 @@ impl UiaContext {
                     states.push(format!("selected={selected}"));
                 }
             }
+            if let Some(label) = expand_label {
+                states.push(label.into());
+            }
+            // Only advertise uia=expand when ordinary click(ref) actually routes to ExpandCollapse.
+            let direct_expand = can_expand && !has_invoke && !has_toggle && !has_select;
+            if direct_expand {
+                patterns.push("expand".to_string());
+            }
+            let published_click_route = if has_invoke {
+                PublishedClickRoute::Invoke
+            } else if has_toggle {
+                PublishedClickRoute::Toggle
+            } else if has_select {
+                PublishedClickRoute::Select
+            } else if direct_expand {
+                PublishedClickRoute::Expand
+            } else {
+                PublishedClickRoute::Other
+            };
 
             let stored = StoredRef {
                 hwnd,
                 pid: win_info.pid,
                 process_create_time: win_info.process_create_time,
                 element: el.clone(),
+                published_click_route,
             };
             let ui_el = UiElement {
                 previous_ref: String::new(),
@@ -856,6 +922,114 @@ impl StoredRef {
                 .ok()
         }
     }
+
+    fn query_pattern_checked<T: windows::core::Interface>(
+        &self,
+        gate: super::Dispatch<'_>,
+        available_prop: access::UIA_PROPERTY_ID,
+        pattern_id: access::UIA_PATTERN_ID,
+    ) -> Result<Option<T>, HelperError> {
+        query_pattern_with(
+            gate,
+            || unsafe {
+                let prop = self
+                    .element
+                    .GetCurrentPropertyValue(available_prop)
+                    .map_err(|_| {
+                        HelperError::new(
+                            "stale_ref",
+                            "Cannot verify UIA control pattern before dispatch. Observe before retrying.",
+                        )
+                    })?;
+                bool::try_from(&prop).map_err(|_| {
+                    HelperError::new(
+                        "stale_ref",
+                        "Unreadable UIA control pattern availability. Observe before retrying.",
+                    )
+                })
+            },
+            || unsafe { self.element.GetCurrentPatternAs::<T>(pattern_id) },
+        )
+    }
+}
+
+fn query_pattern_with<T>(
+    gate: super::Dispatch<'_>,
+    read_available: impl FnOnce() -> Result<bool, HelperError>,
+    read_pattern: impl FnOnce() -> windows::core::Result<T>,
+) -> Result<Option<T>, HelperError> {
+    // Sample activity/cancellation immediately after EACH COM provider read, including failures.
+    let available = gate.read(read_available())??;
+    if !available {
+        return Ok(None);
+    }
+    gate.read(read_pattern())?.map(Some).map_err(|_| {
+        HelperError::new(
+            "stale_ref",
+            "UIA control pattern became unavailable before dispatch. Observe before retrying.",
+        )
+    })
+}
+
+fn check_click_route_compatible(
+    published: PublishedClickRoute,
+    live: PublishedClickRoute,
+) -> Result<(), HelperError> {
+    match published {
+        PublishedClickRoute::Other => Ok(()),
+        expected if live != expected => Err(HelperError::new(
+            "stale_ref",
+            "Control UIA click pattern changed before dispatch. Observe before retrying.",
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn classify_expand_state(raw: Option<i32>) -> (Option<&'static str>, bool) {
+    match raw {
+        Some(v) if v == access::ExpandCollapseState_Collapsed.0 => (Some("expanded=false"), true),
+        Some(v) if v == access::ExpandCollapseState_Expanded.0 => (Some("expanded=true"), true),
+        Some(v) if v == access::ExpandCollapseState_PartiallyExpanded.0 => {
+            (Some("expanded=partial"), true)
+        }
+        // LeafNode (3) and unreadable/unknown values do not advertise direct expand/collapse.
+        _ => (None, false),
+    }
+}
+
+fn dispatch_expand_collapse(
+    gate: super::Dispatch<'_>,
+    published_expandable: bool,
+    read_state: impl FnOnce() -> windows::core::Result<access::ExpandCollapseState>,
+    do_expand: impl FnOnce() -> windows::core::Result<()>,
+    do_collapse: impl FnOnce() -> windows::core::Result<()>,
+) -> Result<Option<&'static str>, HelperError> {
+    let state = gate.read(read_state())?.map_err(|_| {
+        HelperError::new(
+            "stale_ref",
+            "Cannot verify expand/collapse state before dispatch.",
+        )
+    })?;
+    match state {
+        access::ExpandCollapseState_Collapsed | access::ExpandCollapseState_PartiallyExpanded => {
+            invoke_provider(gate, "uia_expand", do_expand)
+        }
+        access::ExpandCollapseState_Expanded => invoke_provider(gate, "uia_collapse", do_collapse),
+        access::ExpandCollapseState_LeafNode => {
+            if published_expandable {
+                Err(HelperError::new(
+                    "stale_ref",
+                    "Control is no longer expandable. Observe before retrying.",
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Err(HelperError::new(
+            "stale_ref",
+            "Unrecognized expand/collapse state before dispatch.",
+        )),
+    }
 }
 
 pub(super) fn checked(pattern: &IUIAutomationTogglePattern) -> Option<bool> {
@@ -866,26 +1040,92 @@ pub(super) fn checked(pattern: &IUIAutomationTogglePattern) -> Option<bool> {
     }
 }
 
-/// A missing pattern permits fallback. Once called, a provider may have acted even on error.
+/// A missing pattern permits fallback only when no explicit UIA click route was published.
+/// COM failures and incompatible pattern drift fail closed with `stale_ref`, and once called a
+/// provider may have acted even on error (`uncertain`).
 pub fn try_uia_invoke(
     stored: &StoredRef,
     gate: super::Dispatch<'_>,
 ) -> Result<Option<&'static str>, HelperError> {
-    if let Some(button) = gate.read(stored.invoke_pattern())? {
-        return invoke_provider(gate, "uia_invoke", || unsafe { button.Invoke() });
+    try_uia_invoke_with(
+        stored.published_click_route,
+        gate,
+        || {
+            stored.query_pattern_checked::<IUIAutomationInvokePattern>(
+                gate,
+                access::UIA_IsInvokePatternAvailablePropertyId,
+                access::UIA_InvokePatternId,
+            )
+        },
+        |button| unsafe { button.Invoke() },
+        || {
+            stored.query_pattern_checked::<IUIAutomationTogglePattern>(
+                gate,
+                access::UIA_IsTogglePatternAvailablePropertyId,
+                access::UIA_TogglePatternId,
+            )
+        },
+        |toggle| unsafe { toggle.Toggle() },
+        || {
+            stored.query_pattern_checked::<IUIAutomationSelectionItemPattern>(
+                gate,
+                access::UIA_IsSelectionItemPatternAvailablePropertyId,
+                access::UIA_SelectionItemPatternId,
+            )
+        },
+        |item| unsafe { item.Select() },
+        || {
+            stored.query_pattern_checked::<IUIAutomationExpandCollapsePattern>(
+                gate,
+                access::UIA_IsExpandCollapsePatternAvailablePropertyId,
+                access::UIA_ExpandCollapsePatternId,
+            )
+        },
+        |expand| unsafe { expand.CurrentExpandCollapseState() },
+        |expand| unsafe { expand.Expand() },
+        |expand| unsafe { expand.Collapse() },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_uia_invoke_with<I, T, S, E>(
+    published: PublishedClickRoute,
+    gate: super::Dispatch<'_>,
+    query_invoke: impl FnOnce() -> Result<Option<I>, HelperError>,
+    do_invoke: impl FnOnce(I) -> windows::core::Result<()>,
+    query_toggle: impl FnOnce() -> Result<Option<T>, HelperError>,
+    do_toggle: impl FnOnce(T) -> windows::core::Result<()>,
+    query_select: impl FnOnce() -> Result<Option<S>, HelperError>,
+    do_select: impl FnOnce(S) -> windows::core::Result<()>,
+    query_expand: impl FnOnce() -> Result<Option<E>, HelperError>,
+    read_expand_state: impl FnOnce(&E) -> windows::core::Result<access::ExpandCollapseState>,
+    do_expand: impl FnOnce(&E) -> windows::core::Result<()>,
+    do_collapse: impl FnOnce(&E) -> windows::core::Result<()>,
+) -> Result<Option<&'static str>, HelperError> {
+    if let Some(button) = query_invoke()? {
+        check_click_route_compatible(published, PublishedClickRoute::Invoke)?;
+        return invoke_provider(gate, "uia_invoke", || do_invoke(button));
     }
-    if let Some(toggle) = gate.read(stored.toggle_pattern())? {
-        return invoke_provider(gate, "uia_toggle", || unsafe { toggle.Toggle() });
+    if let Some(toggle) = query_toggle()? {
+        check_click_route_compatible(published, PublishedClickRoute::Toggle)?;
+        return invoke_provider(gate, "uia_toggle", || do_toggle(toggle));
     }
-    let selection: windows::core::Result<IUIAutomationSelectionItemPattern> = unsafe {
-        stored
-            .element
-            .GetCurrentPatternAs(access::UIA_SelectionItemPatternId)
-    };
-    let Ok(item) = gate.read(selection)? else {
-        return Ok(None);
-    };
-    invoke_provider(gate, "uia_select", || unsafe { item.Select() })
+    if let Some(item) = query_select()? {
+        check_click_route_compatible(published, PublishedClickRoute::Select)?;
+        return invoke_provider(gate, "uia_select", || do_select(item));
+    }
+    if let Some(expand) = query_expand()? {
+        check_click_route_compatible(published, PublishedClickRoute::Expand)?;
+        return dispatch_expand_collapse(
+            gate,
+            published == PublishedClickRoute::Expand,
+            || read_expand_state(&expand),
+            || do_expand(&expand),
+            || do_collapse(&expand),
+        );
+    }
+    check_click_route_compatible(published, PublishedClickRoute::Other)?;
+    Ok(None)
 }
 
 fn invoke_provider(
@@ -1450,6 +1690,7 @@ pub(super) fn focused_child(field: &StoredRef, target: &WindowInfo) -> Option<HW
 fn commit_button(
     kind: i32,
     push: bool,
+    published: PublishedClickRoute,
     gate: super::Dispatch<'_>,
     verify: impl FnOnce() -> Result<(), HelperError>,
     click: impl FnOnce() -> Result<bool, HelperError>,
@@ -1465,6 +1706,9 @@ fn commit_button(
     if !supported {
         return Ok(false);
     }
+    if push {
+        check_click_route_compatible(published, PublishedClickRoute::Invoke)?;
+    }
     verify()?;
     gate.commit(click)
 }
@@ -1478,6 +1722,7 @@ fn cancelled_native_control_check_never_clicks() {
         let result = commit_button(
             kind,
             push,
+            PublishedClickRoute::Other,
             super::Dispatch::quiet(&cancel),
             || {
                 cancel.store(true, Ordering::SeqCst);
@@ -1490,6 +1735,48 @@ fn cancelled_native_control_check_never_clicks() {
         );
         assert!(result.is_err());
         assert_eq!(clicks, 0, "kind={kind}");
+    }
+
+    // Native checkpoint push-button activation MUST enforce published_click_route compatibility:
+    // incompatible published routes (Expand, Select, Toggle) fail closed with stale_ref and 0 clicks.
+    let cancel = AtomicBool::new(false);
+    for drifted in [
+        PublishedClickRoute::Expand,
+        PublishedClickRoute::Select,
+        PublishedClickRoute::Toggle,
+    ] {
+        let mut clicks = 0;
+        let err = commit_button(
+            BS_PUSHBUTTON,
+            true,
+            drifted,
+            super::Dispatch::quiet(&cancel),
+            || panic!("verify must not run after incompatible published route"),
+            || {
+                clicks += 1;
+                Ok(true)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "stale_ref");
+        assert_eq!(clicks, 0);
+    }
+    // Compatible published Invoke / Other routes activate normally.
+    for compat in [PublishedClickRoute::Invoke, PublishedClickRoute::Other] {
+        let mut clicks = 0;
+        let activated = commit_button(
+            BS_PUSHBUTTON,
+            true,
+            compat,
+            super::Dispatch::quiet(&cancel),
+            || Ok(()),
+            || {
+                clicks += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(activated && clicks == 1);
     }
 }
 
@@ -1524,6 +1811,7 @@ pub(super) fn activate_button(
         commit_button(
             kind,
             push_name.is_some(),
+            stored.published_click_route,
             gate,
             || {
                 let name_matches = match push_name {
@@ -2048,7 +2336,13 @@ fn activity_during_final_property_read_revokes_ui_actions() {
             result.unwrap();
         }
         assert_eq!(calls, usize::from(!foreground));
-        for route in ["uia_invoke", "uia_toggle", "uia_select"] {
+        for route in [
+            "uia_invoke",
+            "uia_toggle",
+            "uia_select",
+            "uia_expand",
+            "uia_collapse",
+        ] {
             let mut dispatched = false;
             let result = invoke_provider(gate, route, || {
                 dispatched = true;
@@ -2061,5 +2355,344 @@ fn activity_during_final_property_read_revokes_ui_actions() {
                 assert_eq!(result.unwrap(), Some(route));
             }
         }
+    }
+}
+
+#[test]
+fn expand_collapse_classification_retention_and_dispatch_cover_all_states_and_errors() {
+    use std::cell::Cell;
+
+    assert_eq!(
+        classify_expand_state(Some(access::ExpandCollapseState_Collapsed.0)),
+        (Some("expanded=false"), true)
+    );
+    assert_eq!(
+        classify_expand_state(Some(access::ExpandCollapseState_Expanded.0)),
+        (Some("expanded=true"), true)
+    );
+    assert_eq!(
+        classify_expand_state(Some(access::ExpandCollapseState_PartiallyExpanded.0)),
+        (Some("expanded=partial"), true)
+    );
+    assert_eq!(
+        classify_expand_state(Some(access::ExpandCollapseState_LeafNode.0)),
+        (None, false)
+    );
+    assert_eq!(classify_expand_state(Some(99)), (None, false));
+    assert_eq!(classify_expand_state(None), (None, false));
+
+    // Custom expandable container (Group/Custom) with actionable ExpandCollapse is never dropped.
+    assert!(should_keep_element(
+        access::UIA_GroupControlTypeId.0,
+        "",
+        "",
+        None,
+        true
+    ));
+    assert!(!should_keep_element(
+        access::UIA_GroupControlTypeId.0,
+        "",
+        "",
+        None,
+        false
+    ));
+    assert!(!is_structural_wrapper(
+        access::UIA_GroupControlTypeId.0,
+        true,
+        false,
+        true
+    ));
+
+    let cancel = AtomicBool::new(false);
+    let gate = super::Dispatch::quiet(&cancel);
+
+    // 1. Collapsed & PartiallyExpanded -> Expand() -> uia_expand.
+    for state in [
+        access::ExpandCollapseState_Collapsed,
+        access::ExpandCollapseState_PartiallyExpanded,
+    ] {
+        let expanded = Cell::new(0usize);
+        let collapsed = Cell::new(0usize);
+        let route = dispatch_expand_collapse(
+            gate,
+            true,
+            || Ok(state),
+            || {
+                expanded.set(expanded.get() + 1);
+                Ok(())
+            },
+            || {
+                collapsed.set(collapsed.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(route, Some("uia_expand"));
+        assert_eq!((expanded.get(), collapsed.get()), (1, 0));
+    }
+
+    // 2. Expanded -> Collapse() -> uia_collapse.
+    let expanded = Cell::new(0usize);
+    let collapsed = Cell::new(0usize);
+    let route = dispatch_expand_collapse(
+        gate,
+        true,
+        || Ok(access::ExpandCollapseState_Expanded),
+        || {
+            expanded.set(expanded.get() + 1);
+            Ok(())
+        },
+        || {
+            collapsed.set(collapsed.get() + 1);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(route, Some("uia_collapse"));
+    assert_eq!((expanded.get(), collapsed.get()), (0, 1));
+
+    // 3. LeafNode: genuine leaf falls through (Ok(None)), whereas published_expandable drifts to stale_ref.
+    assert_eq!(
+        dispatch_expand_collapse(
+            gate,
+            false,
+            || Ok(access::ExpandCollapseState_LeafNode),
+            || panic!("must not expand leaf"),
+            || panic!("must not collapse leaf"),
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        dispatch_expand_collapse(
+            gate,
+            true,
+            || Ok(access::ExpandCollapseState_LeafNode),
+            || panic!("must not expand drifted leaf"),
+            || panic!("must not collapse drifted leaf"),
+        )
+        .unwrap_err()
+        .code,
+        "stale_ref"
+    );
+
+    // 4. Unreadable or unknown state fails closed with stale_ref (0 calls).
+    assert_eq!(
+        dispatch_expand_collapse(
+            gate,
+            true,
+            || Err(windows::core::Error::empty()),
+            || panic!("must not expand unreadable"),
+            || panic!("must not collapse unreadable"),
+        )
+        .unwrap_err()
+        .code,
+        "stale_ref"
+    );
+    assert_eq!(
+        dispatch_expand_collapse(
+            gate,
+            true,
+            || Ok(access::ExpandCollapseState(99)),
+            || panic!("must not expand unknown"),
+            || panic!("must not collapse unknown"),
+        )
+        .unwrap_err()
+        .code,
+        "stale_ref"
+    );
+
+    // 5. COM failure after invoking Expand/Collapse returns uncertain (never falls back to HID).
+    assert_eq!(
+        dispatch_expand_collapse(
+            gate,
+            true,
+            || Ok(access::ExpandCollapseState_Collapsed),
+            || Err(windows::core::Error::empty()),
+            || panic!("wrong action"),
+        )
+        .unwrap_err()
+        .code,
+        "uncertain"
+    );
+
+    // 6. Per-provider-read activity & cancellation checkpoints inside query_pattern_with:
+    //    takeover or cancel arriving between COM #1 (availability) and COM #2 (GetCurrentPatternAs)
+    //    MUST abort immediately before invoking COM #2.
+    {
+        use std::cell::Cell;
+        let takeover_after_first = Cell::new(false);
+        let second_called = Cell::new(false);
+        let tk_gate = super::Dispatch {
+            cancel: &cancel,
+            activity: &|| {
+                if takeover_after_first.get() {
+                    Err(HelperError::new("human_takeover", "user moved mouse"))
+                } else {
+                    Ok(())
+                }
+            },
+        };
+        let err = query_pattern_with::<()>(
+            tk_gate,
+            || {
+                takeover_after_first.set(true);
+                Ok(true)
+            },
+            || {
+                second_called.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "human_takeover");
+        assert!(
+            !second_called.get(),
+            "COM #2 must not run after takeover on COM #1"
+        );
+
+        // Cancellation between COM #1 and COM #2 aborts immediately before COM #2.
+        let cancel_mid = AtomicBool::new(false);
+        let second_called_c = Cell::new(false);
+        let c_gate = super::Dispatch {
+            cancel: &cancel_mid,
+            activity: &|| Ok(()),
+        };
+        let c_err = query_pattern_with::<()>(
+            c_gate,
+            || {
+                cancel_mid.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(true)
+            },
+            || {
+                second_called_c.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(c_err.code, "unavailable");
+        assert!(
+            !second_called_c.get(),
+            "COM #2 must not run after cancel on COM #1"
+        );
+
+        // Takeover occurring during a failing COM #2 beats stale_ref.
+        let tk_on_second = Cell::new(false);
+        let tk_gate2 = super::Dispatch {
+            cancel: &cancel,
+            activity: &|| {
+                if tk_on_second.get() {
+                    Err(HelperError::new("human_takeover", "user moved mouse"))
+                } else {
+                    Ok(())
+                }
+            },
+        };
+        let err2 = query_pattern_with::<()>(
+            tk_gate2,
+            || Ok(true),
+            || {
+                tk_on_second.set(true);
+                Err(windows::core::Error::empty())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err2.code, "human_takeover");
+    }
+
+    // 7. Production dispatch drift through try_uia_invoke_with:
+    //    - Reverse drift: published Select losing Select and exposing Expand -> stale_ref (Expand NOT called).
+    //    - Forward drift: published Expand gaining Invoke or losing Expand -> stale_ref (neither runs).
+    //    - Published Other dispatches cleanly to Expand or falls back to None.
+    {
+        let mut expand_called = false;
+        let rev_err = try_uia_invoke_with(
+            PublishedClickRoute::Select,
+            gate,
+            || Ok(None::<()>),
+            |()| panic!("invoke must not run"),
+            || Ok(None::<()>),
+            |()| panic!("toggle must not run"),
+            || Ok(None::<()>),
+            |()| panic!("select must not run"),
+            || Ok(Some(())),
+            |()| Ok(access::ExpandCollapseState_Collapsed),
+            |()| {
+                expand_called = true;
+                Ok(())
+            },
+            |()| panic!("collapse must not run"),
+        )
+        .unwrap_err();
+        assert_eq!(rev_err.code, "stale_ref");
+        assert!(!expand_called);
+
+        let fwd_err = try_uia_invoke_with(
+            PublishedClickRoute::Expand,
+            gate,
+            || Ok(Some(())),
+            |()| panic!("drifted invoke must not run"),
+            || Ok(None::<()>),
+            |()| panic!("toggle must not run"),
+            || Ok(None::<()>),
+            |()| panic!("select must not run"),
+            || Ok(None::<()>),
+            |()| Ok(access::ExpandCollapseState_Collapsed),
+            |()| panic!("expand must not run"),
+            |()| panic!("collapse must not run"),
+        )
+        .unwrap_err();
+        assert_eq!(fwd_err.code, "stale_ref");
+
+        let lost_err = try_uia_invoke_with(
+            PublishedClickRoute::Expand,
+            gate,
+            || Ok(None::<()>),
+            |()| panic!("invoke must not run"),
+            || Ok(None::<()>),
+            |()| panic!("toggle must not run"),
+            || Ok(None::<()>),
+            |()| panic!("select must not run"),
+            || Ok(None::<()>),
+            |()| Ok(access::ExpandCollapseState_Collapsed),
+            |()| panic!("expand must not run"),
+            |()| panic!("collapse must not run"),
+        )
+        .unwrap_err();
+        assert_eq!(lost_err.code, "stale_ref");
+
+        let ok_expand = try_uia_invoke_with(
+            PublishedClickRoute::Expand,
+            gate,
+            || Ok(None::<()>),
+            |()| panic!("invoke must not run"),
+            || Ok(None::<()>),
+            |()| panic!("toggle must not run"),
+            || Ok(None::<()>),
+            |()| panic!("select must not run"),
+            || Ok(Some(())),
+            |()| Ok(access::ExpandCollapseState_Collapsed),
+            |()| Ok(()),
+            |()| panic!("collapse must not run"),
+        )
+        .unwrap();
+        assert_eq!(ok_expand, Some("uia_expand"));
+
+        let ok_other_hid = try_uia_invoke_with(
+            PublishedClickRoute::Other,
+            gate,
+            || Ok(None::<()>),
+            |()| panic!("invoke must not run"),
+            || Ok(None::<()>),
+            |()| panic!("toggle must not run"),
+            || Ok(None::<()>),
+            |()| panic!("select must not run"),
+            || Ok(None::<()>),
+            |()| Ok(access::ExpandCollapseState_Collapsed),
+            |()| panic!("expand must not run"),
+            |()| panic!("collapse must not run"),
+        )
+        .unwrap();
+        assert_eq!(ok_other_hid, None);
     }
 }

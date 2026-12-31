@@ -229,6 +229,34 @@ def resolve_wheel_platform_tag(
     )
 
 
+_MAX_ISOLATION_SETUP_BYTES = 16 * 1024 * 1024
+
+
+def _validate_windows_isolation_setup(iso_bin: Path, tag: str) -> None:
+    """Validate 64-bit Windows PE32+ header, architecture match, and size ceiling (matching runtime checks)."""
+    size = iso_bin.stat().st_size
+    if size <= 0 or size > _MAX_ISOLATION_SETUP_BYTES:
+        raise ValueError(f"Isolation setup binary {iso_bin.name} size ({size} bytes) is outside allowed bounds.")
+    with iso_bin.open("rb") as fh:
+        data = fh.read(4096)
+    if len(data) < 64 or data[:2] != b"MZ":
+        raise ValueError(f"Isolation setup binary {iso_bin.name} is not a valid Windows PE32+ executable.")
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 26 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        raise ValueError(f"Isolation setup binary {iso_bin.name} is missing a valid PE header.")
+    machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+    opt_magic = struct.unpack_from("<H", data, pe_off + 24)[0]
+    arch = {0x8664: "x86_64", 0xAA64: "arm64"}.get(machine)
+    if arch is None or opt_magic != 0x020B:
+        raise ValueError(
+            f"Isolation setup binary {iso_bin.name} failed 64-bit PE32+ validation "
+            f"(machine={machine:#x}, opt_magic={opt_magic:#x})."
+        )
+    tag_plat = _parse_platform_tag(tag)
+    if tag_plat is None or tag_plat != ("win", arch):
+        raise ValueError(f"Isolation setup binary {iso_bin.name} (win/{arch}) does not match platform tag {tag!r}.")
+
+
 def repack_wheel_with_helper(
     pure_wheel: Path,
     helper_path: Path,
@@ -236,6 +264,8 @@ def repack_wheel_with_helper(
     *,
     platform_tag: str = "",
     target_triple: str = "",
+    isolation_setup_path: Path | None = None,
+    require_isolation_setup: bool = False,
 ) -> Path:
     """Repack *pure_wheel* into a platform-tagged wheel embedding *helper_path* in ``icode_computer_use/bin/``."""
     if not pure_wheel.is_file():
@@ -244,6 +274,23 @@ def repack_wheel_with_helper(
         raise FileNotFoundError(f"Helper binary not found: {helper_path}")
 
     tag = resolve_wheel_platform_tag(helper_path, platform_tag=platform_tag, target_triple=target_triple)
+    iso_bin: Path | None = None
+    if tag.startswith("win"):
+        if isolation_setup_path is not None:
+            if not isolation_setup_path.is_file():
+                raise FileNotFoundError(f"Isolation setup binary not found: {isolation_setup_path}")
+            iso_bin = isolation_setup_path
+        else:
+            sibling = helper_path.parent / "icode-cua-isolation-setup.exe"
+            if sibling.is_file():
+                iso_bin = sibling
+            elif require_isolation_setup:
+                raise FileNotFoundError(
+                    f"Windows bundled wheel requires icode-cua-isolation-setup.exe (not found alongside "
+                    f"{helper_path}); pass --isolation-setup <path>."
+                )
+        if iso_bin is not None:
+            _validate_windows_isolation_setup(iso_bin, tag)
     stem = pure_wheel.name.removesuffix(".whl")
     parts = stem.split("-")
     if len(parts) < 5:
@@ -287,6 +334,15 @@ def repack_wheel_with_helper(
         bin_info.external_attr = (mode & 0xFFFF) << 16
         zout.writestr(bin_info, helper_bytes)
         records.append((helper_arcname, _sha256_b64(helper_bytes), str(len(helper_bytes))))
+
+        if iso_bin is not None:
+            iso_bytes = iso_bin.read_bytes()
+            iso_arcname = "icode_computer_use/bin/icode-cua-isolation-setup.exe"
+            iso_info = zipfile.ZipInfo(iso_arcname)
+            iso_info.compress_type = zipfile.ZIP_DEFLATED
+            iso_info.external_attr = (mode & 0xFFFF) << 16
+            zout.writestr(iso_info, iso_bytes)
+            records.append((iso_arcname, _sha256_b64(iso_bytes), str(len(iso_bytes))))
 
         if not record_arcname:
             raise ValueError(f"Wheel {pure_wheel.name} is missing .dist-info/RECORD")
@@ -380,6 +436,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--build-rust", action="store_true", help="Run cargo build --release before bundling")
     parser.add_argument("--helper", default="", help="Explicit path to a prebuilt icode-cua-helper binary")
+    parser.add_argument(
+        "--isolation-setup",
+        default="",
+        help="Explicit path to prebuilt icode-cua-isolation-setup.exe (required for Windows bundled wheels if not alongside --helper)",
+    )
     parser.add_argument("--platform-tag", default="", help="Override PEP 425 platform tag (e.g. win_amd64)")
     args = parser.parse_args(argv)
 
@@ -406,12 +467,15 @@ def main(argv: list[str] | None = None) -> int:
 
         helper = _resolve_helper_path(args.helper, args.build_rust)
         target_triple = "" if args.helper else os.environ.get("CARGO_BUILD_TARGET", "").strip()
+        iso_setup_path = Path(args.isolation_setup).expanduser().resolve() if args.isolation_setup else None
         bundled = repack_wheel_with_helper(
             pure_wheel,
             helper,
             out_dir,
             platform_tag=args.platform_tag,
             target_triple=target_triple,
+            isolation_setup_path=iso_setup_path,
+            require_isolation_setup=True,
         )
         print(f"Built self-contained platform wheel: {bundled} (helper={helper.name})")
         return 0

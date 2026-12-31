@@ -8,7 +8,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -55,6 +55,47 @@ def running_loop() -> asyncio.AbstractEventLoop | None:
         return asyncio.get_running_loop()
     except RuntimeError:
         return None
+
+
+class DeadlineExceeded(Exception):
+    """Internal signal that a driver coroutine did not settle within its registry deadline."""
+
+
+async def await_bounded[T](
+    coro: Awaitable[T],
+    seconds: float,
+    pending_tasks: set[asyncio.Task[Any]],
+    *,
+    deadline_grace: float = 0.05,
+    cancel_grace: float = 1.0,
+    on_cancel_hang: Callable[[], None] | None = None,
+) -> T:
+    """Await *coro* with bounded timeout and caller-cancel grace, tracking it in *pending_tasks*."""
+    limit = seconds if seconds > 0 else None
+    task = asyncio.ensure_future(coro)
+    pending_tasks.add(task)
+    task.add_done_callback(consume_task_exception)
+    task.add_done_callback(pending_tasks.discard)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=limit)
+        if task in done:
+            if task.cancelled():
+                raise ComputerError("unavailable", "Desktop helper closed while the call was in flight.")
+            return task.result()
+        task.cancel()
+        await asyncio.wait({task}, timeout=deadline_grace)
+        raise DeadlineExceeded
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None and current.cancelling() == 0 and task.cancelled():
+            raise ComputerError("unavailable", "Desktop helper closed while the call was in flight.") from None
+        task.cancel()
+        if not task.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait({task}, timeout=cancel_grace)
+        if not task.done() and on_cancel_hang is not None:
+            on_cancel_hang()
+        raise
 
 
 def cancel_tasks(*tasks: asyncio.Future[Any] | None, loop_closed: bool = False) -> None:
@@ -106,28 +147,24 @@ class TakeoverGate:
     """In-memory one-shot desktop admission notice for unreported input-release failures."""
 
     def __init__(self) -> None:
-        self._pending: object | None = None
+        self._pending: int | None = None
 
     def clear(self) -> None:
         self._pending = None
 
+    @property
+    def has_pending(self) -> bool:
+        return self._pending is not None
+
     def record(self, source: Any, out: CloseOutcome) -> None:
         if out.blocks_takeover and not source.failure_reported:
-            self._pending = source
+            self._pending = id(source)
 
     def acknowledge(self, source: Any, out: CloseOutcome) -> None:
         if out.cleanup_error is not None:
             source.failure_reported = True
-            if self._pending is source:
+            if self._pending == id(source):
                 self._pending = None
-
-    def acknowledge_many(self, sources: Sequence[Any], outcomes: Sequence[CloseOutcome]) -> ComputerError | None:
-        first_err: ComputerError | None = None
-        for source, out in zip(sources, outcomes, strict=True):
-            self.acknowledge(source, out)
-            if first_err is None and out.cleanup_error is not None:
-                first_err = out.cleanup_error
-        return first_err
 
     def consume(self) -> ComputerError | None:
         if self._pending is None:

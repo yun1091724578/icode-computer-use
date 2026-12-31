@@ -119,7 +119,7 @@ jobs:
       - name: Build bundled Windows wheel
         run: |
           uv python install 3.14.10
-          uv run --no-project --python 3.14.10 python scripts/build_wheel.py --bundle-helper --helper native/cua-helper/target/release/icode-cua-helper.exe --platform-tag win_amd64 --out-dir dist
+          uv run --no-project --python 3.14.10 python scripts/build_wheel.py --bundle-helper --helper native/cua-helper/target/release/icode-cua-helper.exe --isolation-setup native/cua-helper/target/release/icode-cua-isolation-setup.exe --platform-tag win_amd64 --out-dir dist
 
       - name: Upload Windows helper and wheel artifacts
         uses: actions/upload-artifact@v4
@@ -127,6 +127,7 @@ jobs:
           name: windows-helper-and-wheel
           path: |
             native/cua-helper/target/release/icode-cua-helper.exe
+            native/cua-helper/target/release/icode-cua-isolation-setup.exe
             dist/*.whl
 
   rust-linux-stub:

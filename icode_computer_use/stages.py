@@ -66,6 +66,11 @@ def _screen_point(frame: Frame, x: float, y: float) -> tuple[int, int]:
 def _bind_input(step: NormalizedStep, state: DesktopState | None, frame_id: str) -> NormalizedStep:
     if not step.global_input:
         return step
+    frame: Frame | None = None
+    if frame_id:
+        frame = state.frame if state is not None else None
+        if frame is None or frame.id != frame_id:
+            raise ComputerError("stale_ref", "Image expired. Observe the target again and use its new frame_id.")
     if not state or not state.target_window_id:
         raise ComputerError("blocked", "Focus the intended window and observe it by window_id before system input.")
     if step.window_id and normalize_window_id(step.window_id) != normalize_window_id(state.target_window_id):
@@ -75,10 +80,7 @@ def _bind_input(step: NormalizedStep, state: DesktopState | None, frame_id: str)
     ):
         raise ComputerError("blocked", "Target not in foreground. Use computer_app focus then observe it again.")
     step = replace(step, window_id=state.target_window_id)
-    if frame_id:
-        frame = state.frame
-        if not frame or frame.id != frame_id:
-            raise ComputerError("stale_ref", "Image expired. Observe the target again and use its new frame_id.")
+    if frame is not None:
         if step.x is not None and step.y is not None:
             x, y = _screen_point(frame, step.x, step.y)
             step = replace(step, x=x, y=y)

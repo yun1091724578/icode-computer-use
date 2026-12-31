@@ -150,7 +150,7 @@ Read `target` and `view_id` from `[STATE]`. `active` describes the foreground wi
 
 Once a provider read or another checkpoint observes the target in the foreground, user activity monitoring continues through the action, its refresh and a requested follow-up screenshot. On `human_takeover`, end the turn. A completed action remains recorded even when its screenshot is discarded. A separate read-only observation remains available. An entirely passive background action retains its scope during capture. Without `continuous_capture`, the action result retains its confirmed state. Upgrade the helper or take a separate screenshot without replaying the action.
 
-Prefer direct operations on `uia=invoke`, `uia=value` and `uia=toggle` controls. For example, given refs and a view ID from the same snapshot, send the following `computer_act` steps.
+Prefer direct operations on `uia=invoke`, `uia=value`, `uia=toggle`, `uia=select`, and `uia=expand` controls (no preliminary focus click needed; `uia=expand` expands or collapses controls in place and triggers a full post-action refresh). For example, given refs and a view ID from the same snapshot, send the following `computer_act` steps.
 
 ```json
 {
@@ -169,6 +169,9 @@ Prefer direct operations on `uia=invoke`, `uia=value` and `uia=toggle` controls.
 - Use `match_role` with the role shown in the tree to avoid matching text inside an edit field. A match can predate the action. Check the actual receipt or expected state change.
 - `[RESULT]` reports batch completion separately from the application outcome. `unreported` counts steps with no receipt. For `uncertain` or a lost reply, inspect the target before deciding what remains. Never resend the entire batch.
 - After `human_takeover`, end the turn. The plugin blocks further actions, window management, clipboard writes and waits for that invocation, even after closing the helper or an automatic workflow `FRESH` retry (`scope.restart()`) that reuses the same invocation ID. Inspection and closing remain available. Resume only on a new user turn or a new invocation ID. If the host supplies no invocation ID, start a new session. Never switch to shell input.
+- If physical desktop input happens *before* dispatch while an observed screenshot frame is pending (before any step executes and with no prior latched takeover), `computer_act` refuses the expired frame with `stale_ref`, sends zero input, clears the pending target so coordinates cannot be replayed blindly, and does **not** latch `human_takeover`. Re-observe before retrying. Physical input during an active action, refresh, or follow-up capture still triggers turn-ending `human_takeover`.
+- Before claiming foreground focus (`computer_app(action="focus")` or standalone `focus`) or dispatching dynamic HID fallback / unframed global input, the Windows helper checks for a brief quiet desktop window (400 ms idle, no user-held mouse buttons or modifier keys; focus requests wait cooperatively up to 2 s). If the user remains continuously active, the call yields cleanly with `blocked` (zero input sent, no `human_takeover` lockout).
+- Optional Windows RDP Child Session isolation prerequisites can be checked via `icode-cua-setup --check` and enabled on supported Windows Pro/Enterprise hosts via `icode-cua-setup --enable-isolation` (invokes the dedicated single-purpose `icode-cua-isolation-setup.exe` through official Windows UAC without altering firewall or network RDP settings; Windows Home, non-interactive sessions, or cancelled UAC automatically remain in zero-config local cooperative mode).
 
 - The helper checks for takeover again after reading foreground control properties, immediately before writing or invoking an action. If a target error accompanies `human_takeover`, keep the error for diagnosis and end the turn immediately. Unrelated desktop activity alone does not stop passive work on background controls.
 - User activity during focus or keyboard validation takes precedence over a simultaneous target error. A positioning click may already have been sent when typing stops. After the final verified mouse or keyboard action, a change to the Windows input timestamp alone cannot distinguish software-generated events from typing in the same focused control. Leave the desktop idle until the tool returns.
@@ -207,7 +210,7 @@ Inspect the saved 320 × 144 image. Substitute the latest `frame_id` in this exa
 
 聊天标题已匹配时跳过搜索。没有控件引用的输入、按键和快捷键（包括粘贴）每次都要单独调用，传入最新窗口截图的 `frame_id`，需要支持 `keyboard_focus` 的 helper。先确认标题和输入区，输入草稿时指定 `screenshot=true`。核对新图里的草稿和收件人后，用新 `frame_id` 单独按回车或组合回车。多行文本用可写控件引用。键盘焦点变化会中止输入，自绘界面可能共用同一个窗口句柄，仍需看图核对。
 
-若在定位或键盘校验时发现用户接管，优先报告接管。打字停止时，定位点击可能已经发出。最后一次鼠标或键盘操作完成校验后，若焦点和指针保持不变，Windows 输入时间戳无法区分软件注入和在原控件中继续打字。请等工具返回后再操作桌面。聚焦失败时请用户将窗口切到前台，再重新观察。遇到 `human_takeover` 立即结束本轮，不要切换到命令行模拟输入。同一轮内仍可查看状态或关闭助手，等待、桌面操作和剪贴板写入会被拒绝，关闭助手或保留同一 invocation ID 的工作流自动 `FRESH` 重试（`scope.restart()`）也不会解除限制。收到新的用户请求或新的 invocation ID 后再继续。
+若在定位或键盘校验时发现用户接管，优先报告接管。打字停止时，定位点击可能已经发出。若仅在等待模型决策期间（尚未派发任何步骤且此前未触发接管）发生了桌面鼠标/键盘活动，导致待用窗口截图过期，`computer_act` 会直接以 `stale_ref` 拒绝本次过期帧并清空待操作目标（零输入发出），不会锁死当前轮次，重新观察后即可继续。最后一次鼠标或键盘操作完成校验后，若焦点和指针保持不变，Windows 输入时间戳无法区分软件注入和在原控件中继续打字。请等工具返回后再操作桌面。聚焦失败时请用户将窗口切到前台，再重新观察。遇到 `human_takeover` 立即结束本轮，不要切换到命令行模拟输入。同一轮内仍可查看状态或关闭助手，等待、桌面操作和剪贴板写入会被拒绝，关闭助手或保留同一 invocation ID 的工作流自动 `FRESH` 重试（`scope.restart()`）也不会解除限制。收到新的用户请求或新的 invocation ID 后再继续。
 
 助手在读取控件属性后检查目标是否进入前台。一旦检测到前台状态，接管检查持续到关联截图结束。全程被动的后台操作保留原监控范围。旧版助手不支持自动截图时，保留已确认的状态，升级助手或单独截图即可，不要重放动作。若回执同时包含目标错误和 `human_takeover`，请保留错误供排查，并立即结束本轮。被动操作后台控件时，无关的桌面活动不会单独触发接管。
 

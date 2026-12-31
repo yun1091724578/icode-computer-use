@@ -1,12 +1,14 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Cross-process kernel-backed desktop lease stored in a private owner-only user directory."""
+"""Cross-process kernel-backed desktop lease and canonical resource-id/lock-name validation."""
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import time
@@ -16,6 +18,47 @@ from typing import Any, cast
 from .protocol import ComputerError
 
 _WIN_LOCK_OFFSET = 4096
+
+DEFAULT_LOCAL_RESOURCE_ID = "local:default"
+DEFAULT_LOCAL_LEASE_NAME = "desktop.lease.lock"
+
+_RESOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,127}$")
+_LOCK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,126}[A-Za-z0-9]$")
+_WIN_RESERVED_STEMS = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
+
+
+def normalize_resource_id(raw: str) -> str:
+    """Canonicalize an interactive-desktop resource identifier (empty maps to ``local:default``)."""
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return DEFAULT_LOCAL_RESOURCE_ID
+    if not _RESOURCE_ID_RE.fullmatch(cleaned):
+        raise ComputerError(
+            "bad_request",
+            f"Invalid desktop resource_id {raw!r}; expected 1-128 chars matching [a-z0-9:._-].",
+        )
+    return cleaned
+
+
+def lease_filename_for_resource(resource_id: str) -> str:
+    """Map *resource_id* to a collision-free lock filename, preserving ``desktop.lease.lock`` for local."""
+    canonical = normalize_resource_id(resource_id)
+    if canonical == DEFAULT_LOCAL_RESOURCE_ID:
+        return DEFAULT_LOCAL_LEASE_NAME
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return f"desktop-{digest}.lease.lock"
+
+
+def _validate_lock_name(lock_name: str) -> str:
+    if (
+        not _LOCK_NAME_RE.fullmatch(lock_name)
+        or ".." in lock_name
+        or lock_name.split(".", 1)[0].lower() in _WIN_RESERVED_STEMS
+    ):
+        raise ComputerError("permission_denied", f"Unsafe desktop lease filename {lock_name!r}.")
+    return lock_name
 
 
 def _lock_fd_nonblocking(fd: int) -> bool:
@@ -101,20 +144,37 @@ class DesktopLease:
     """Kernel-backed cross-process desktop lease in a private user directory.
 
     Scope: advisory singleton coordination among cooperative iCode processes under the same OS user
-    account on one interactive desktop (not a defense against hostile same-user processes or RDP
-    multi-session virtualization). POSIX enforces ``O_NOFOLLOW``, UID ownership, and ``0o700`` mode;
-    Windows uses a user-private ``%LOCALAPPDATA%`` directory with symlink/reparse rejection and
-    ``msvcrt.locking``.
+    account on one interactive desktop resource. POSIX enforces ``O_NOFOLLOW``, UID ownership, and
+    ``0o700`` mode; Windows uses a user-private ``%LOCALAPPDATA%`` directory with symlink/reparse
+    rejection and ``msvcrt.locking``.
     """
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        resource_id: str = DEFAULT_LOCAL_RESOURCE_ID,
+        lock_name: str | None = None,
+    ) -> None:
+        self._resource_id = normalize_resource_id(resource_id)
+        resolved_name = (
+            lease_filename_for_resource(self._resource_id) if lock_name is None else _validate_lock_name(lock_name)
+        )
         self._dir = directory
-        self._path = directory / "desktop.lease.lock"
+        self._path = directory / resolved_name
         self._fd: int | None = None
 
     @property
     def held(self) -> bool:
         return self._fd is not None
+
+    @property
+    def directory(self) -> Path:
+        return self._dir
+
+    @property
+    def resource_id(self) -> str:
+        return self._resource_id
 
     @property
     def path(self) -> Path:
@@ -133,6 +193,7 @@ class DesktopLease:
             fd = os.open(str(self._path), flags, 0o600)
         except OSError as exc:
             raise ComputerError("permission_denied", f"Failed to open desktop lease file safely: {exc}") from exc
+        locked = False
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
@@ -146,18 +207,23 @@ class DesktopLease:
                     "lease_busy",
                     f"Another live process currently holds the desktop automation lease{pid_info}.",
                 )
+            locked = True
+            payload = json.dumps(
+                {"pid": os.getpid(), "owner": owner_label, "resource_id": self._resource_id, "acquired_at": time.time()}
+            ).encode("utf-8")
+            try:
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, payload)
+            except OSError:
+                pass
+            self._fd = fd
         except BaseException:
+            if locked:
+                _unlock_fd(fd)
             with contextlib.suppress(OSError):
                 os.close(fd)
             raise
-        payload = json.dumps({"pid": os.getpid(), "owner": owner_label, "acquired_at": time.time()}).encode("utf-8")
-        try:
-            os.ftruncate(fd, 0)
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, payload)
-        except OSError:
-            pass
-        self._fd = fd
 
     def _read_holder(self) -> dict[str, Any] | None:
         try:
@@ -176,4 +242,11 @@ class DesktopLease:
             os.close(fd)
 
 
-__all__ = ["DesktopLease", "default_private_lease_dir"]
+__all__ = [
+    "DEFAULT_LOCAL_LEASE_NAME",
+    "DEFAULT_LOCAL_RESOURCE_ID",
+    "DesktopLease",
+    "default_private_lease_dir",
+    "lease_filename_for_resource",
+    "normalize_resource_id",
+]

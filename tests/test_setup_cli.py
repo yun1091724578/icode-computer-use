@@ -443,6 +443,63 @@ def test_build_wheel_repacks_self_contained_platform_wheel(tmp_path: Path, monke
         ]
         assert len(record_lines) == 1
 
+    # Windows bundled wheels require icode-cua-isolation-setup.exe when require_isolation_setup=True,
+    # enforce strict PE32+ / arch validation, and embed BOTH executables in ZIP + RECORD when valid.
+    import struct
+
+    with pytest.raises(FileNotFoundError, match="icode-cua-isolation-setup.exe"):
+        mod.repack_wheel_with_helper(
+            pure_whl, fake_helper, out_dir / "req-missing", platform_tag="win_amd64", require_isolation_setup=True
+        )
+
+    def _pe_bytes(*, machine: int = 0x8664, opt_magic: int = 0x020B) -> bytes:
+        buf = bytearray(128)
+        buf[0:2] = b"MZ"
+        struct.pack_into("<I", buf, 0x3C, 0x40)
+        buf[0x40:0x44] = b"PE\x00\x00"
+        struct.pack_into("<H", buf, 0x44, machine)
+        struct.pack_into("<H", buf, 0x58, opt_magic)
+        return bytes(buf)
+
+    for bad_name, bad_payload in (
+        ("garbage.exe", b"MZ-fake-not-a-pe"),
+        ("pe32.exe", _pe_bytes(machine=0x8664, opt_magic=0x010B)),
+        ("arm64.exe", _pe_bytes(machine=0xAA64, opt_magic=0x020B)),
+    ):
+        bad_iso = tmp_path / bad_name
+        bad_iso.write_bytes(bad_payload)
+        with pytest.raises(ValueError, match="PE32\\+|does not match"):
+            mod.repack_wheel_with_helper(
+                pure_whl,
+                fake_helper,
+                out_dir / f"bad-{bad_name}",
+                platform_tag="win_amd64",
+                isolation_setup_path=bad_iso,
+                require_isolation_setup=True,
+            )
+
+    valid_iso_bytes = _pe_bytes(machine=0x8664, opt_magic=0x020B)
+    fake_iso = tmp_path / "my-isolation-setup.exe"
+    fake_iso.write_bytes(valid_iso_bytes)
+    both_whl = mod.repack_wheel_with_helper(
+        pure_whl,
+        fake_helper,
+        out_dir / "both",
+        platform_tag="win_amd64",
+        isolation_setup_path=fake_iso,
+        require_isolation_setup=True,
+    )
+    with zipfile.ZipFile(both_whl, "r") as zf:
+        bin_entries = sorted(n for n in zf.namelist() if n.startswith("icode_computer_use/bin/"))
+        assert bin_entries == [
+            "icode_computer_use/bin/icode-cua-helper.exe",
+            "icode_computer_use/bin/icode-cua-isolation-setup.exe",
+        ]
+        assert zf.read("icode_computer_use/bin/icode-cua-isolation-setup.exe") == valid_iso_bytes
+        rec_text = zf.read("icode_computer_use-0.1.0.dist-info/RECORD").decode("utf-8")
+        assert "icode_computer_use/bin/icode-cua-helper.exe,sha256=" in rec_text
+        assert "icode_computer_use/bin/icode-cua-isolation-setup.exe,sha256=" in rec_text
+
     # 32-bit Windows platform tag detection and CARGO_TARGET_DIR resolution.
     monkeypatch.setattr(mod.sys, "platform", "win32")
     monkeypatch.setattr(mod.platform, "machine", lambda: "x86")
@@ -1097,3 +1154,86 @@ def test_install_from_distinguishes_local_permission_error_and_missing(
     rc = setup_cli.main(["--install-from", str(unreadable), "--install-dir", str(install_dir), "--no-probe"])
     assert rc == 1
     assert "access denied on source" in capsys.readouterr().err
+
+
+def test_setup_cli_check_prints_isolation_summary_and_enable_isolation_handles_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from icode_computer_use.sessions.isolation import IsolationStatus
+
+    helper = tmp_path / setup_cli._exe_name()
+    helper.write_bytes(b"bin")
+    status_ready = IsolationStatus(
+        platform="win32",
+        supported=True,
+        edition="Professional",
+        mstscax_present=True,
+        service_state="running",
+        service_start_type="manual",
+        child_enabled=True,
+        child_session_id=None,
+        elevated=False,
+        interactive_session=True,
+        prerequisites_ready=True,
+        reason="ready",
+    )
+    status_home = IsolationStatus(
+        platform="win32",
+        supported=False,
+        edition="Core",
+        mstscax_present=True,
+        service_state="missing",
+        service_start_type="unknown",
+        child_enabled=False,
+        child_session_id=None,
+        elevated=False,
+        interactive_session=True,
+        prerequisites_ready=False,
+        reason="Windows edition 'Core' does not support Child Sessions.",
+    )
+    monkeypatch.setattr(setup_cli, "locate_helper", lambda _p: (helper, "test"))
+    monkeypatch.setattr(setup_cli, "_probe_helper", lambda _b: (True, "platform=windows version=0.1.0 protocol=2"))
+    monkeypatch.setattr(setup_cli, "probe_isolation_status", lambda: status_home)
+    assert setup_cli.main(["--check"]) == 0
+    out = capsys.readouterr().out
+    assert "OK:" in out and "Isolation: local_cooperative" in out
+
+    # --enable-isolation cleanly reports fallback on Home edition (exit 1, zero crash).
+    monkeypatch.setattr(
+        setup_cli,
+        "enable_child_session_elevated",
+        lambda *, allow_enable_service=False: (False, "Child Session isolation unsupported.", status_home),
+    )
+    assert setup_cli.main(["--enable-isolation"]) == 1
+    err = capsys.readouterr().err
+    assert "Fallback: local_cooperative" in err
+
+    # --enable-isolation discloses permitted startup-type change even when pre-UAC start_type is unknown.
+    status_unknown = IsolationStatus(
+        platform="win32",
+        supported=True,
+        edition="Professional",
+        mstscax_present=True,
+        service_state="access_denied",
+        service_start_type="unknown",
+        child_enabled=None,
+        child_session_id=None,
+        elevated=False,
+        interactive_session=True,
+        prerequisites_ready=False,
+        reason="access_denied",
+    )
+    monkeypatch.setattr(setup_cli, "probe_isolation_status", lambda: status_unknown)
+
+    seen_flags: list[bool] = []
+
+    def _ok(*, allow_enable_service: bool = False):
+        seen_flags.append(allow_enable_service)
+        return True, "Child Session prerequisites enabled.", status_ready
+
+    monkeypatch.setattr(setup_cli, "enable_child_session_elevated", _ok)
+    assert setup_cli.main(["--enable-isolation", "--allow-enable-service"]) == 0
+    assert seen_flags == [True]
+    out_enable = capsys.readouterr().out
+    assert "Manual (Demand Start)" in out_enable
+    assert "OK: Child Session prerequisites enabled." in out_enable

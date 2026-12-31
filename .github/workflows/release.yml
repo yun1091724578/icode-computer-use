@@ -52,14 +52,17 @@ jobs:
           New-Item -ItemType Directory -Path dist -Force | Out-Null
 
           $builtExe = "native/cua-helper/target/release/icode-cua-helper.exe"
+          $builtIsoExe = "native/cua-helper/target/release/icode-cua-isolation-setup.exe"
           Copy-Item $builtExe "dist/icode-cua-helper-win-x86_64.exe" -Force
+          Copy-Item $builtIsoExe "dist/icode-cua-isolation-setup-win-x86_64.exe" -Force
 
-          # Stage clean tracked tree with the freshly built static-CRT helper and pack deterministic .icode-plugin.zip
+          # Stage clean tracked tree with the freshly built static-CRT binaries and pack deterministic .icode-plugin.zip
           $stage = Join-Path $env:TEMP ("icode-cua-pack-" + [guid]::NewGuid().ToString("N").Substring(0,8))
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           git archive HEAD | tar -x -C $stage
           New-Item -ItemType Directory -Path (Join-Path $stage "bin\win-amd64") -Force | Out-Null
           Copy-Item $builtExe (Join-Path $stage "bin\win-amd64\icode-cua-helper.exe") -Force
+          Copy-Item $builtIsoExe (Join-Path $stage "bin\win-amd64\icode-cua-isolation-setup.exe") -Force
           $bundleZip = (Resolve-Path "dist").Path + "\icode-computer-use-$tag.icode-plugin.zip"
           uv run --project _icode_host --no-sync icode plugin validate $stage
           uv run --project _icode_host --no-sync icode plugin pack $stage --out $bundleZip
@@ -67,7 +70,7 @@ jobs:
 
           # Build pure-Python and self-contained Windows wheels
           uv run --no-project --python 3.14.10 python scripts/build_wheel.py --out-dir dist
-          uv run --no-project --python 3.14.10 python scripts/build_wheel.py --bundle-helper --helper dist/icode-cua-helper-win-x86_64.exe --platform-tag win_amd64 --out-dir dist
+          uv run --no-project --python 3.14.10 python scripts/build_wheel.py --bundle-helper --helper dist/icode-cua-helper-win-x86_64.exe --isolation-setup dist/icode-cua-isolation-setup-win-x86_64.exe --platform-tag win_amd64 --out-dir dist
 
           $lines = Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -92,6 +95,7 @@ jobs:
           gh release create $tag `
             "dist/icode-computer-use-$tag.icode-plugin.zip" `
             dist/icode-cua-helper-win-x86_64.exe `
+            dist/icode-cua-isolation-setup-win-x86_64.exe `
             dist/*.whl `
             dist/SHA256SUMS.txt `
             --title "icode-computer-use $tag" `

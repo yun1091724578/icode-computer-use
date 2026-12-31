@@ -40,6 +40,16 @@ impl Foreground {
             .filter(|h| !h.0.is_null());
         Self { info, root }
     }
+
+    #[cfg(test)]
+    pub(super) fn from_info(info: Option<WindowInfo>) -> Self {
+        let root = info
+            .as_ref()
+            .and_then(verified_hwnd)
+            .map(|h| unsafe { GetAncestor(h, GA_ROOT) })
+            .filter(|h| !h.0.is_null());
+        Self { info, root }
+    }
 }
 
 fn disjoint(a: &Bounds, b: &Bounds) -> bool {

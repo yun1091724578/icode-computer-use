@@ -347,6 +347,66 @@ type StepExecResult = Result<(StepReport, Option<HWND>), Box<(StepReport, &'stat
 
 const UNCERTAIN_HUMAN_TAKEOVER: &str = "uncertain_human_takeover";
 
+struct StepEntryBlock {
+    report: StepReport,
+    stop_reason: &'static str,
+    warning: String,
+    pre_dispatch_frame_stale: bool,
+}
+
+fn check_step_entry_activity(
+    i: usize,
+    from_frame: bool,
+    takeover_active: bool,
+    input: &InputController,
+    step: &StepInput,
+) -> Option<StepEntryBlock> {
+    let idx = i + 1;
+    let pre_dispatch_clean = i == 0 && from_frame && input.is_clear_and_idle();
+    if !(from_frame || (i > 0 && takeover_active)) {
+        return None;
+    }
+    let err = input.ensure_not_taken_over().err()?;
+    if pre_dispatch_clean && err.code == "human_takeover" {
+        // Physical desktop activity occurred while the observed frame was waiting
+        // for the model (before any step or input was dispatched, with no prior
+        // latched takeover). Refuse the stale frame with stale_ref instead of
+        // latching a turn-wide human_takeover lockout.
+        let (report, stop_reason) = step_error_report(
+            idx,
+            &step.op,
+            &step.ref_id,
+            "stale_ref",
+            "Desktop input occurred while the observed frame was pending; no input was sent.",
+        );
+        return Some(StepEntryBlock {
+            report,
+            stop_reason,
+            warning: String::new(),
+            pre_dispatch_frame_stale: true,
+        });
+    }
+    let is_takeover = err.code == "human_takeover";
+    Some(StepEntryBlock {
+        report: StepReport {
+            index: idx,
+            op: step.op.clone(),
+            status: "stopped".to_string(),
+            target: String::new(),
+            detail: err.message,
+            error_code: err.code.clone(),
+        },
+        stop_reason: stop_reason_for_code(&err.code),
+        warning: if is_takeover {
+            "Aborted remaining steps because physical human input was detected."
+        } else {
+            "Aborted remaining steps because user input activity could not be verified."
+        }
+        .to_string(),
+        pre_dispatch_frame_stale: false,
+    })
+}
+
 fn stop_reason_for_code(code: &str) -> &'static str {
     match code {
         "elevated_target" => "elevated_target",
@@ -578,6 +638,8 @@ struct InputBaseline {
 struct StepAdmission {
     block_system_input: bool,
     allow_elevated: bool,
+    quiet_already_checked: bool,
+    pinned_focus_window: Option<(HWND, WindowInfo)>,
 }
 
 impl InputBaseline {
@@ -606,6 +668,12 @@ pub struct PlatformBackend {
     last_target_window: Option<WindowInfo>,
     policy: PolicyGuard,
     uia: UiaContext,
+    #[cfg(test)]
+    simulated_foreground: Option<WindowInfo>,
+    #[cfg(test)]
+    simulated_point_window: Option<WindowInfo>,
+    #[cfg(test)]
+    after_quiet_wait: Option<Box<dyn FnOnce()>>,
 }
 
 // Subsequent refresh and follow-up capture must use the actual match, even
@@ -619,13 +687,15 @@ fn adopt_wait_target(last: &mut Option<WindowInfo>, matched: &WindowInfo) -> boo
 }
 
 // Local refresh skips UIA reads for unchanged static labels, so it must be disabled
-// whenever verification (expect/checkpoint/track_refs) requires a fresh complete sample.
+// whenever verification (expect/checkpoint/track_refs) requires a fresh complete sample,
+// or when an expand/collapse step may have added or removed child subtrees.
 fn can_attempt_local_refresh(
     params: &ActParams,
     stop_reason: &str,
     warning: &str,
     baseline_empty: bool,
     hid_engaged: bool,
+    structural_change: bool,
 ) -> bool {
     !params.require_full_refresh
         && params.track_refs.is_empty()
@@ -634,6 +704,7 @@ fn can_attempt_local_refresh(
         && warning.is_empty()
         && !baseline_empty
         && !hid_engaged
+        && !structural_change
 }
 
 fn refresh_wait_target(hwnd: HWND, fallback: WindowInfo) -> WindowInfo {
@@ -844,13 +915,14 @@ impl PlatformBackend {
         &mut self,
         params: &AppParams,
         cancel: &AtomicBool,
+        batch_started: &mut bool,
     ) -> Result<AppActionResult, HelperError> {
         let allow_elevated = params.allow_elevated || self.policy.allow_elevated;
-        let gate = Dispatch {
-            cancel,
-            activity: &|| self.input.ensure_not_taken_over(),
-        };
         if params.action == "open" {
+            let gate = Dispatch {
+                cancel,
+                activity: &|| self.input.ensure_not_taken_over(),
+            };
             let target = if params.app_id.is_empty() {
                 &params.app_name
             } else {
@@ -924,10 +996,45 @@ impl PlatformBackend {
         };
         self.policy.enforce_window(&info, allow_elevated)?;
         if params.action == "focus" {
+            self.input
+                .wait_for_quiet_and_begin_batch(cancel)
+                .inspect_err(|_| {
+                    self.invalidate_observation();
+                    self.last_target_window = None;
+                })?;
+            *batch_started = true;
+            self.input.watch(true);
+            #[cfg(test)]
+            if let Some(hook) = self.after_quiet_wait.take() {
+                hook();
+            }
+            if !verify_window_identity(hwnd, info.pid, info.process_create_time) {
+                return Err(HelperError::new(
+                    "not_found",
+                    "Target window exited or changed while waiting for idle desktop.",
+                ));
+            }
+            let Some(live_info) =
+                window_info_for_hwnd(hwnd, foreground_hwnd().unwrap_or_default(), false)
+            else {
+                return Err(HelperError::new(
+                    "not_found",
+                    "Target window is no longer visible after waiting for idle desktop.",
+                ));
+            };
+            self.policy.enforce_window(&live_info, allow_elevated)?;
+            let gate = Dispatch {
+                cancel,
+                activity: &|| self.input.ensure_not_taken_over(),
+            };
             self.input.guarded(cancel, || {
-                focus_hwnd_strict(hwnd, info.pid, info.process_create_time, gate)
+                focus_hwnd_strict(hwnd, live_info.pid, live_info.process_create_time, gate)
             })?;
         } else {
+            let gate = Dispatch {
+                cancel,
+                activity: &|| self.input.ensure_not_taken_over(),
+            };
             self.input.ensure_not_taken_over()?;
             manage_hwnd(
                 hwnd,
@@ -957,6 +1064,8 @@ impl PlatformBackend {
                     .is_none_or(|w| !w.window_id.eq_ignore_ascii_case(&info.window_id))
                 || foreground_hwnd() != Some(hwnd))
         {
+            self.invalidate_observation();
+            self.last_target_window = None;
             return Err(HelperError::new("occluded", windows_util::FOCUS_REQUIRED));
         }
         Ok(AppActionResult {
@@ -977,7 +1086,29 @@ impl PlatformBackend {
             last_target_window: None,
             policy: PolicyGuard::with_host_ancestors(detect_host_ancestor_pids()),
             uia,
+            #[cfg(test)]
+            simulated_foreground: None,
+            #[cfg(test)]
+            simulated_point_window: None,
+            #[cfg(test)]
+            after_quiet_wait: None,
         })
+    }
+
+    fn live_foreground_info(&self) -> Option<WindowInfo> {
+        #[cfg(test)]
+        if let Some(info) = self.simulated_foreground.as_ref() {
+            return Some(info.clone());
+        }
+        foreground_window_info()
+    }
+
+    fn capture_foreground(&self) -> transitions::Foreground {
+        #[cfg(test)]
+        if let Some(info) = self.simulated_foreground.as_ref() {
+            return transitions::Foreground::from_info(Some(info.clone()));
+        }
+        transitions::Foreground::capture()
     }
 
     fn invalidate_observation(&mut self) {
@@ -1230,6 +1361,46 @@ impl PlatformBackend {
         }
     }
 
+    fn validate_focus_ref_preflight(
+        &self,
+        step: &StepInput,
+        allow_elevated: bool,
+        cancel: &AtomicBool,
+    ) -> bool {
+        let Some(stored) = self.view.refs.get(&step.ref_id) else {
+            return false;
+        };
+        if !verify_window_identity(stored.hwnd, stored.pid, stored.process_create_time) {
+            return false;
+        }
+        let Some(info) =
+            window_info_for_hwnd(stored.hwnd, foreground_hwnd().unwrap_or_default(), false)
+        else {
+            return false;
+        };
+        if (!step.window_id.is_empty() && !step.window_id.eq_ignore_ascii_case(&info.window_id))
+            || (!step.app_id.is_empty() && !matches_process(&info, &step.app_id))
+        {
+            return false;
+        }
+        if self.policy.enforce_window(&info, allow_elevated).is_err() {
+            return false;
+        }
+        if !unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(stored.hwnd) }
+            .as_bool()
+        {
+            return false;
+        }
+        uia::verify_for_dispatch(
+            stored,
+            Dispatch {
+                cancel,
+                activity: &|| Ok(()),
+            },
+        )
+        .is_ok()
+    }
+
     fn execute_one_step(
         &mut self,
         idx: usize,
@@ -1241,6 +1412,8 @@ impl PlatformBackend {
         let StepAdmission {
             block_system_input,
             allow_elevated,
+            quiet_already_checked,
+            pinned_focus_window,
         } = admission;
         let step = &remaining[0];
         let target_label = if !step.ref_id.is_empty() {
@@ -1294,7 +1467,7 @@ impl PlatformBackend {
             target::verify(baseline.window.as_ref(), &step.window_id, live)
         };
         if target::uses_system_input(step) {
-            let Some(fg) = foreground_window_info() else {
+            let Some(fg) = self.live_foreground_info() else {
                 return Err(make_err(
                     "blocked",
                     "Cannot identify active foreground window for global HID input (fail-closed).",
@@ -1308,8 +1481,16 @@ impl PlatformBackend {
                 .map(|(hwnd, _, _)| hwnd)
                 .ok_or_else(|| make_err("blocked", "No valid input window."))
         };
+        #[cfg(test)]
+        let simulated_point = self.simulated_point_window.as_ref();
         let verify_point_target = |x: i32, y: i32| -> Result<(), HelperError> {
-            let Some(info) = window_info_at_point(x, y) else {
+            #[cfg(test)]
+            let info = simulated_point
+                .cloned()
+                .or_else(|| window_info_at_point(x, y));
+            #[cfg(not(test))]
+            let info = window_info_at_point(x, y);
+            let Some(info) = info else {
                 return Err(HelperError::new(
                     "blocked",
                     format!("Cannot identify target window at ({x},{y}) (fail-closed)."),
@@ -1474,6 +1655,9 @@ impl PlatformBackend {
             "focus" => {
                 if !step.ref_id.is_empty() {
                     let stored = resolve_ref()?;
+                    if !quiet_already_checked {
+                        self.input.ensure_desktop_not_busy().map_err(map_err)?;
+                    }
                     self.input
                         .guarded(cancel, || {
                             focus_element_strict(
@@ -1488,15 +1672,47 @@ impl PlatformBackend {
                         .map_err(map_err)?;
                     focused_target_hwnd = Some(stored.hwnd);
                 } else {
-                    let windows = enumerate_windows();
-                    let Some((hwnd, info)) =
-                        self.resolve_target_window(&step.app_id, &step.window_id, "", &windows)
-                    else {
-                        return Err(make_err("not_found", "Target window not found for focus."));
+                    let (hwnd, info) = if let Some((pinned_hwnd, pinned_info)) = pinned_focus_window
+                    {
+                        if !verify_window_identity(
+                            pinned_hwnd,
+                            pinned_info.pid,
+                            pinned_info.process_create_time,
+                        ) {
+                            return Err(make_err(
+                                "not_found",
+                                "Target window exited or changed while waiting for idle desktop.",
+                            ));
+                        }
+                        let Some(live_info) = window_info_for_hwnd(
+                            pinned_hwnd,
+                            foreground_hwnd().unwrap_or_default(),
+                            false,
+                        ) else {
+                            return Err(make_err(
+                                "not_found",
+                                "Target window is no longer visible after waiting for idle desktop.",
+                            ));
+                        };
+                        (pinned_hwnd, live_info)
+                    } else {
+                        let windows = enumerate_windows();
+                        let Some((hwnd, info)) =
+                            self.resolve_target_window(&step.app_id, &step.window_id, "", &windows)
+                        else {
+                            return Err(make_err(
+                                "not_found",
+                                "Target window not found for focus.",
+                            ));
+                        };
+                        (hwnd, info)
                     };
                     self.policy
                         .enforce_window(&info, allow_elevated)
                         .map_err(map_err)?;
+                    if !quiet_already_checked {
+                        self.input.ensure_desktop_not_busy().map_err(map_err)?;
+                    }
                     self.input
                         .guarded(cancel, || {
                             focus_hwnd_strict(hwnd, info.pid, info.process_create_time, desktop)
@@ -1558,6 +1774,7 @@ impl PlatformBackend {
                     }
                     // Focus first, then relocate live bounds + confirm UIA hit-test before HID fallback
                     // and re-verify live target identity/bounds/hit after move_cursor and before every press.
+                    self.input.ensure_desktop_not_busy().map_err(map_err)?;
                     let hwnd = stored.hwnd;
                     let hid_target = HidTargetCheck {
                         uia: &self.uia,
@@ -1590,6 +1807,7 @@ impl PlatformBackend {
                         step.y.unwrap_or(0.0).round() as i32,
                     );
                     check_point_policy(x, y)?;
+                    self.input.ensure_desktop_not_busy().map_err(map_err)?;
                     self.input
                         .click_verified(raw_hwnd()?, (x, y), right, double, cancel, || {
                             verify_point_target(x, y)
@@ -1606,6 +1824,7 @@ impl PlatformBackend {
                 }
                 let (x, y) = if !step.ref_id.is_empty() {
                     let stored = resolve_ref()?;
+                    self.input.ensure_desktop_not_busy().map_err(map_err)?;
                     let hid_target = HidTargetCheck {
                         uia: &self.uia,
                         policy: &self.policy,
@@ -1627,6 +1846,7 @@ impl PlatformBackend {
                         step.y.unwrap_or(0.0).round() as i32,
                     );
                     check_point_policy(x, y)?;
+                    self.input.ensure_desktop_not_busy().map_err(map_err)?;
                     (x, y)
                 };
                 self.input.move_cursor(x, y, cancel).map_err(map_err)?;
@@ -1645,6 +1865,7 @@ impl PlatformBackend {
                 );
                 check_point_policy(x, y)?;
                 check_point_policy(tx, ty)?;
+                self.input.ensure_desktop_not_busy().map_err(map_err)?;
                 let hwnd = raw_hwnd()?;
                 self.input
                     .guarded(cancel, || reject_window_chrome_drag(hwnd, x, y))
@@ -1675,6 +1896,7 @@ impl PlatformBackend {
                     .or_else(input::get_cursor_pos)
                     .ok_or_else(|| make_err("blocked", "Cannot verify the scroll point."))?;
                 check_point_policy(x, y)?;
+                self.input.ensure_desktop_not_busy().map_err(map_err)?;
                 self.input
                     .scroll(
                         raw_hwnd()?,
@@ -1706,6 +1928,7 @@ impl PlatformBackend {
                     target::validate_hid_text(&step.text).map_err(map_err)?;
                     // Focus first, then relocate live bounds + confirm UIA hit-test before HID typing
                     // and re-verify live target identity/bounds/hit after move_cursor and before press.
+                    self.input.ensure_desktop_not_busy().map_err(map_err)?;
                     let hwnd = stored.hwnd;
                     let hid_target = HidTargetCheck {
                         uia: &self.uia,
@@ -1751,6 +1974,7 @@ impl PlatformBackend {
                             "Typing without UI ref disabled by block_system_input.",
                         ));
                     }
+                    self.input.ensure_desktop_not_busy().map_err(map_err)?;
                     keyboard
                 };
                 if step.clear {
@@ -1774,6 +1998,7 @@ impl PlatformBackend {
                 self.policy.check_hotkey(&step.key).map_err(map_err)?;
                 let keyboard =
                     KeyboardTarget::from_frame(raw_hwnd()?, baseline.keyboard).map_err(map_err)?;
+                self.input.ensure_desktop_not_busy().map_err(map_err)?;
                 self.input
                     .send_key_combo(keyboard, &step.key, cancel)
                     .map_err(map_err)?;
@@ -1868,8 +2093,56 @@ impl DesktopPlatform for PlatformBackend {
         let frame = self.frame_pending.take();
         target::validate_keyboard_steps(&params.steps)?;
         let from_frame = frame.is_some() && params.steps.iter().any(target::uses_system_input);
-        if !from_frame {
+        let mut pinned_focus_window: Option<(HWND, WindowInfo)> = None;
+        let standalone_focus_ready =
+            !from_frame && params.steps.len() == 1 && params.steps[0].op == "focus" && {
+                let s = &params.steps[0];
+                if !s.ref_id.is_empty() {
+                    self.validate_focus_ref_preflight(s, allow_elevated, cancel)
+                } else {
+                    let wins = enumerate_windows();
+                    if let Some((hwnd, info)) =
+                        self.resolve_target_window(&s.app_id, &s.window_id, "", &wins)
+                        && self.policy.enforce_window(&info, allow_elevated).is_ok()
+                    {
+                        pinned_focus_window = Some((hwnd, info));
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+        if standalone_focus_ready {
+            if let Err(err) = self.input.wait_for_quiet_and_begin_batch(cancel) {
+                let step = &params.steps[0];
+                let (rep, stop) =
+                    step_error_report(1, &step.op, &step.ref_id, &err.code, &err.message);
+                self.invalidate_observation();
+                self.last_target_window = None;
+                let state = if cancel.load(Ordering::SeqCst) {
+                    self.base_state(Vec::new())
+                } else {
+                    self.base_state(self.visible_windows())
+                };
+                return Ok(ActResult {
+                    state,
+                    steps: vec![rep],
+                    stop_reason: stop.to_string(),
+                    warning: String::new(),
+                    total_steps,
+                });
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.after_quiet_wait.take() {
+                hook();
+            }
+        } else if !from_frame {
             self.input.begin_batch();
+        } else {
+            // Reset only the per-batch HID counter so sends from a prior completed action
+            // (retained across a follow-up screenshot) do not block pre-dispatch stale_ref
+            // recovery, while preserving the frame baseline, held inputs, and any prior latch.
+            self.input.reset_batch_sends();
         }
         let input_baseline = InputBaseline::capture(frame, self.last_target_window.as_ref());
         self.input.watch(from_frame);
@@ -1879,6 +2152,7 @@ impl DesktopPlatform for PlatformBackend {
         let checked_batch = params.steps.iter().any(|s| s.checkpoint);
         self.input.watch(checked_batch);
         let mut restricted = false;
+        let mut pre_dispatch_frame_stale = false;
 
         for (i, step) in params.steps.iter().enumerate() {
             let idx = i + 1;
@@ -1897,25 +2171,13 @@ impl DesktopPlatform for PlatformBackend {
             // Check human takeover on HID batches AND on foreground UIA mutations (without false-triggering
             // background non-interactive desktop sessions where foreground is NULL or unrelated).
             let takeover_active = self.input.watch(false);
-            if (from_frame || (i > 0 && takeover_active))
-                && let Err(err) = self.input.ensure_not_taken_over()
+            if let Some(blocked) =
+                check_step_entry_activity(i, from_frame, takeover_active, &self.input, step)
             {
-                let is_takeover = err.code == "human_takeover";
-                reports.push(StepReport {
-                    index: idx,
-                    op: step.op.clone(),
-                    status: "stopped".to_string(),
-                    target: String::new(),
-                    detail: err.message,
-                    error_code: err.code.clone(),
-                });
-                stop_reason = stop_reason_for_code(&err.code).to_string();
-                warning = if is_takeover {
-                    "Aborted remaining steps because physical human input was detected."
-                } else {
-                    "Aborted remaining steps because user input activity could not be verified."
-                }
-                .to_string();
+                pre_dispatch_frame_stale = blocked.pre_dispatch_frame_stale;
+                reports.push(blocked.report);
+                stop_reason = blocked.stop_reason.to_string();
+                warning = blocked.warning;
                 break;
             }
 
@@ -1932,7 +2194,7 @@ impl DesktopPlatform for PlatformBackend {
                 break;
             }
             let has_more = i + 1 < total_steps;
-            let before = transitions::Foreground::capture();
+            let before = self.capture_foreground();
             let step_targets_foreground = if !step.ref_id.is_empty() {
                 self.view
                     .refs
@@ -1994,9 +2256,39 @@ impl DesktopPlatform for PlatformBackend {
                 StepAdmission {
                     block_system_input: params.block_system_input || restricted,
                     allow_elevated,
+                    quiet_already_checked: standalone_focus_ready && i == 0,
+                    pinned_focus_window: if i == 0 {
+                        pinned_focus_window.take()
+                    } else {
+                        None
+                    },
                 },
                 cancel,
             );
+            let pre_dispatch_busy = i == 0
+                && prior_sends == 0
+                && self.input.send_count() == 0
+                && result.as_ref().is_err_and(|boxed| {
+                    boxed.0.error_code == "blocked" && boxed.0.detail == input::DESKTOP_BUSY_MSG
+                });
+            if pre_dispatch_busy {
+                let (rep, stop) = *result.unwrap_err();
+                self.invalidate_observation();
+                self.last_target_window = None;
+                self.input.begin_batch();
+                let state = if cancel.load(Ordering::SeqCst) {
+                    self.base_state(Vec::new())
+                } else {
+                    self.base_state(self.visible_windows())
+                };
+                return Ok(ActResult {
+                    state,
+                    steps: vec![rep],
+                    stop_reason: stop.to_string(),
+                    warning,
+                    total_steps,
+                });
+            }
             let post_check = if self.input.watch(
                 self.view
                     .refs
@@ -2066,7 +2358,7 @@ impl DesktopPlatform for PlatformBackend {
                                 == w.window_id
                         })
                 });
-                let after = transitions::Foreground::capture();
+                let after = self.capture_foreground();
                 let require_foreground = self.input.is_hid_engaged()
                     || (next.ref_id.is_empty() && semantic_target.is_none());
                 // Some providers focus the exact edit during SetValue. Only a verified
@@ -2117,6 +2409,31 @@ impl DesktopPlatform for PlatformBackend {
             }
         }
 
+        if pre_dispatch_frame_stale {
+            // Zero steps executed and zero inputs were sent. Drop the expired observation
+            // and last_target_window so neither Python nor native code can blindly replay
+            // screen coordinates without a fresh observation, reset the newly-triggered
+            // pre-dispatch latch, and skip the unused post-rejection UIA refresh.
+            self.invalidate_observation();
+            self.last_target_window = None;
+            self.input.begin_batch();
+            if let Err(rel_err) = self.input.release_held_inputs() {
+                push_warning(&mut warning, &rel_err.message);
+            }
+            let state = if cancel.load(Ordering::SeqCst) {
+                self.base_state(Vec::new())
+            } else {
+                self.base_state(self.visible_windows())
+            };
+            return Ok(ActResult {
+                state,
+                steps: reports,
+                stop_reason,
+                warning,
+                total_steps,
+            });
+        }
+
         // Retain the physical-input baseline through window transitions and the
         // final UIA refresh. Emergency key/button releases change LastInputInfo
         // themselves, so sample before cleanup when anything is still held.
@@ -2143,12 +2460,16 @@ impl DesktopPlatform for PlatformBackend {
                 tracked.push((step.ref_id.clone(), field.clone()));
             }
         }
+        let structural_change = reports
+            .iter()
+            .any(|r| matches!(r.detail.as_str(), "uia_expand" | "uia_collapse"));
         let local = if can_attempt_local_refresh(
             params,
             &stop_reason,
             &warning,
             baseline.is_empty(),
             self.input.is_hid_engaged(),
+            structural_change,
         ) && let Some(watch) = self.watch.as_mut()
             && let Some(target) = self.last_target_window.as_ref()
             && let Some((hwnd, pid, created)) = parse_window_token(&target.window_id)
@@ -2173,15 +2494,20 @@ impl DesktopPlatform for PlatformBackend {
             state.refresh = format!("local:{reads}/{} events={hits}", baseline.len());
             state.local_refresh = true;
             state
-        } else {
-            let (target_app, target_win) = self
-                .last_target_window
-                .as_ref()
-                .map(|w| (w.app_id.clone(), w.window_id.clone()))
-                .unwrap_or_default();
+        } else if let Some(target) = self.last_target_window.as_ref() {
+            let (target_app, target_win) = (target.app_id.clone(), target.window_id.clone());
             self.observe_state(&target_app, &target_win, None, false, cancel)
                 .map(|(s, _)| s)
                 .unwrap_or_else(|_| self.base_state(self.visible_windows()))
+        } else if reports.iter().any(|r| r.status == "ok") {
+            self.observe_state("", "", None, false, cancel)
+                .map(|(s, _)| s)
+                .unwrap_or_else(|_| self.base_state(self.visible_windows()))
+        } else {
+            // Preserve targetless state whenever no step succeeded (error, stopped, or
+            // uncertain preflight) so a failed batch cannot silently adopt an unseen foreground.
+            self.invalidate_observation();
+            self.base_state(self.visible_windows())
         };
 
         self.uia
@@ -2244,9 +2570,15 @@ impl DesktopPlatform for PlatformBackend {
         cancel: &AtomicBool,
     ) -> Result<AppActionResult, HelperError> {
         self.invalidate_observation();
-        self.input.begin_batch();
-        self.input.watch(true);
-        let result = self.app_command(params, cancel);
+        let mut batch_started = params.action != "focus";
+        if batch_started {
+            self.input.begin_batch();
+            self.input.watch(true);
+        }
+        let result = self.app_command(params, cancel, &mut batch_started);
+        if !batch_started {
+            return result;
+        }
         if let Err(err) = self.input.ensure_not_taken_over() {
             if err.code == "human_takeover" {
                 return Err(HelperError::new(
@@ -3063,6 +3395,7 @@ mod tests {
                     pid: 42,
                     process_create_time: 17,
                     element: root.clone(),
+                    published_click_route: uia::PublishedClickRoute::Other,
                 },
             );
             b.last_target_window = Some(WindowInfo {
@@ -3168,6 +3501,7 @@ mod tests {
                     pid: 42,
                     process_create_time: 17,
                     element: root.clone(),
+                    published_click_route: uia::PublishedClickRoute::Other,
                 },
             ));
         }
@@ -3828,23 +4162,36 @@ mod tests {
         };
 
         let plain = make_params(false, false);
-        assert!(can_attempt_local_refresh(&plain, "", "", false, false));
+        assert!(can_attempt_local_refresh(
+            &plain, "", "", false, false, false
+        ));
         assert!(!can_attempt_local_refresh(
             &plain,
             "step_failed",
             "",
             false,
+            false,
             false
         ));
-        assert!(!can_attempt_local_refresh(&plain, "", "warn", false, false));
-        assert!(!can_attempt_local_refresh(&plain, "", "", true, false));
-        assert!(!can_attempt_local_refresh(&plain, "", "", false, true));
+        assert!(!can_attempt_local_refresh(
+            &plain, "", "warn", false, false, false
+        ));
+        assert!(!can_attempt_local_refresh(
+            &plain, "", "", true, false, false
+        ));
+        assert!(!can_attempt_local_refresh(
+            &plain, "", "", false, true, false
+        ));
+        assert!(!can_attempt_local_refresh(
+            &plain, "", "", false, false, true
+        ));
 
         let full_required = make_params(true, false);
         assert!(!can_attempt_local_refresh(
             &full_required,
             "",
             "",
+            false,
             false,
             false
         ));
@@ -3855,6 +4202,7 @@ mod tests {
             "",
             "",
             false,
+            false,
             false
         ));
 
@@ -3863,7 +4211,9 @@ mod tests {
             "track_refs": ["e1"]
         }))
         .expect("parse ActParams");
-        assert!(!can_attempt_local_refresh(&tracked, "", "", false, false));
+        assert!(!can_attempt_local_refresh(
+            &tracked, "", "", false, false, false
+        ));
     }
 
     #[test]
@@ -3905,6 +4255,572 @@ mod tests {
                 err.message.chars().count(),
                 err.message
             );
+        }
+    }
+
+    #[test]
+    fn pre_dispatch_activity_on_pending_frame_returns_stale_ref_without_takeover_latch() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut backend = PlatformBackend::new().expect("init backend");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                -30000,
+                -30000,
+                100,
+                50,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create offscreen test window")
+        };
+        let win = window_info_for_hwnd(hwnd, HWND::default(), false)
+            .expect("query offscreen test window");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let click_params: ActParams = serde_json::from_value(serde_json::json!({
+            "steps": [{"op": "click", "x": -29950, "y": -29975, "window_id": win.window_id}]
+        }))
+        .expect("parse click ActParams");
+
+        // 1. User moves mouse OR presses a key while the observed frame is pending (LLM think time):
+        //    refused cleanly as stale_ref with 0 total sends, targetless state, cleared
+        //    last_target_window (preventing blind coordinate replay), and NO sticky takeover latch.
+        for (after_cursor, after_tick) in [((350, 220), 1500u32), ((100, 100), 1501u32)] {
+            let sends_before = backend.input.total_send_count();
+            backend.input.simulate_input(100, 100, 1000);
+            backend.input.begin_batch();
+            backend.last_target_window = Some(win.clone());
+            backend.frame_pending = Some(CapturedFrame {
+                keyboard: None,
+                window: win.clone(),
+            });
+            backend
+                .input
+                .simulate_input(after_cursor.0, after_cursor.1, after_tick);
+            let res = backend.act(&click_params, &cancel).expect("act result");
+            assert_eq!(res.stop_reason, "step_failed");
+            assert!(res.warning.is_empty());
+            assert_eq!(res.steps.len(), 1);
+            assert_eq!(res.steps[0].status, "error");
+            assert_eq!(res.steps[0].error_code, "stale_ref");
+            assert!(res.steps[0].detail.contains("no input was sent"));
+            assert_eq!(backend.input.total_send_count(), sends_before);
+            assert!(backend.frame_pending.is_none());
+            assert!(backend.last_target_window.is_none());
+            assert!(res.state.target_window_id.is_empty());
+            assert!(res.state.elements.is_empty());
+            // Latch was cleared so the next fresh observation/action is not poisoned.
+            assert!(backend.input.ensure_not_taken_over().is_ok());
+
+            // Blind screen-coordinate replay without an intervening observation is blocked natively,
+            // and a rejected preflight on a targetless backend must NEVER adopt an unseen foreground window!
+            let replay = backend.act(&click_params, &cancel).expect("replay result");
+            assert_eq!(replay.stop_reason, "step_failed");
+            assert_eq!(replay.steps.len(), 1);
+            assert_eq!(replay.steps[0].error_code, "blocked");
+            assert!(backend.last_target_window.is_none());
+            assert!(replay.state.target_window_id.is_empty());
+            assert_eq!(backend.input.total_send_count(), sends_before);
+
+            // A rejected focus step on a targetless backend also stays targetless.
+            let bad_focus: ActParams = serde_json::from_value(serde_json::json!({
+                "steps": [{"op": "focus", "window_id": "w:deadbeef:999999:1"}]
+            }))
+            .expect("parse bad focus ActParams");
+            let focus_rej = backend.act(&bad_focus, &cancel).expect("focus result");
+            assert_eq!(focus_rej.steps[0].status, "error");
+            assert!(backend.last_target_window.is_none());
+            assert!(focus_rej.state.target_window_id.is_empty());
+
+            // A stopped/unavailable preflight (e.g. cancelled before step 1) on a targetless
+            // backend also preserves targetless state and never adopts the live foreground window.
+            let cancelled = Arc::new(AtomicBool::new(true));
+            let stopped_res = backend.act(&bad_focus, &cancelled).expect("stopped result");
+            assert_eq!(stopped_res.steps[0].status, "stopped");
+            assert_eq!(stopped_res.steps[0].error_code, "unavailable");
+            assert!(backend.last_target_window.is_none());
+            assert!(stopped_res.state.target_window_id.is_empty());
+        }
+
+        // 1b. After a successful HID action + follow-up screenshot (prior batch sends > 0,
+        //     latched == Clear, no held inputs), user movement during LLM think time still
+        //     recovers cleanly as stale_ref without latching human_takeover.
+        {
+            let sends_before = backend.input.total_send_count();
+            backend.input.simulate_input(100, 100, 1000);
+            backend.input.begin_batch();
+            backend.input.simulate_prior_hid_send();
+            backend.input.simulate_prior_hid_send();
+            assert!(backend.input.is_hid_engaged());
+            backend.last_target_window = Some(win.clone());
+            backend.frame_pending = Some(CapturedFrame {
+                keyboard: None,
+                window: win.clone(),
+            });
+            backend.input.simulate_input(380, 240, 1550);
+            let res = backend.act(&click_params, &cancel).expect("act result");
+            assert_eq!(res.stop_reason, "step_failed");
+            assert_eq!(res.steps.len(), 1);
+            assert_eq!(res.steps[0].status, "error");
+            assert_eq!(res.steps[0].error_code, "stale_ref");
+            assert_eq!(backend.input.total_send_count(), sends_before);
+            assert!(backend.last_target_window.is_none());
+            assert!(backend.frame_pending.is_none());
+            assert!(backend.input.ensure_not_taken_over().is_ok());
+        }
+
+        // 2. Prior confirmed takeover (e.g. clipboard write failing with human_takeover while
+        //    frame_pending is still Some) MUST NOT be downgraded to stale_ref or cleared.
+        {
+            let sends_before = backend.input.total_send_count();
+            backend.input.simulate_input(100, 100, 1000);
+            backend.input.begin_batch();
+            backend.last_target_window = Some(win.clone());
+            backend.frame_pending = Some(CapturedFrame {
+                keyboard: None,
+                window: win.clone(),
+            });
+            backend.input.simulate_input(350, 220, 1500);
+            let mut clip_writes = 0usize;
+            let clip_err = backend
+                .write_clipboard_guarded(&cancel, |gate| {
+                    gate.commit(|| {
+                        clip_writes += 1;
+                        Ok(())
+                    })
+                })
+                .unwrap_err();
+            assert_eq!(clip_err.code, "human_takeover");
+            assert_eq!(clip_writes, 0);
+            assert!(backend.frame_pending.is_some());
+
+            let after_clip = backend.act(&click_params, &cancel).expect("act result");
+            assert_eq!(after_clip.stop_reason, "human_takeover");
+            assert_eq!(after_clip.steps.len(), 1);
+            assert_eq!(after_clip.steps[0].error_code, "human_takeover");
+            assert_eq!(backend.input.total_send_count(), sends_before);
+            assert_eq!(
+                backend.input.ensure_not_taken_over().unwrap_err().code,
+                "human_takeover"
+            );
+        }
+
+        // 3. OS input sampling failure on pending frame remains fail-closed `unavailable` (never masked as stale_ref).
+        {
+            let sends_before = backend.input.total_send_count();
+            backend.input.simulate_input(100, 100, 1000);
+            backend.input.begin_batch();
+            backend.last_target_window = Some(win.clone());
+            backend.frame_pending = Some(CapturedFrame {
+                keyboard: None,
+                window: win.clone(),
+            });
+            backend.input.simulate_sample(Some((100, 100)), None);
+            let unavail = backend.act(&click_params, &cancel).expect("act result");
+            assert_eq!(unavail.stop_reason, "step_failed");
+            assert_eq!(unavail.steps.len(), 1);
+            assert_eq!(unavail.steps[0].status, "stopped");
+            assert_eq!(unavail.steps[0].error_code, "unavailable");
+            assert_eq!(backend.input.total_send_count(), sends_before);
+        }
+
+        // 4. Once the pending frame passes pre-dispatch freshness check at i == 0,
+        //    concurrent human activity during step 1 STILL aborts strictly with human_takeover.
+        {
+            let sends_before = backend.input.total_send_count();
+            backend.input.simulate_sequence([
+                (Some((100, 100)), Some(1000)), // begin_batch baseline
+                (Some((100, 100)), Some(1000)), // i == 0 from_frame freshness check -> passes
+                (Some((400, 300)), Some(1600)), // pre-step check during execution -> human_takeover
+                (Some((400, 300)), Some(1600)), // before_refresh
+                (Some((400, 300)), Some(1600)), // after_refresh
+            ]);
+            backend.input.begin_batch();
+            backend.last_target_window = Some(win.clone());
+            backend.frame_pending = Some(CapturedFrame {
+                keyboard: None,
+                window: win.clone(),
+            });
+            let inflight = backend.act(&click_params, &cancel).expect("act result");
+            assert_eq!(inflight.stop_reason, "human_takeover");
+            assert_eq!(inflight.steps.len(), 1);
+            assert_eq!(inflight.steps[0].error_code, "human_takeover");
+            assert_eq!(backend.input.total_send_count(), sends_before);
+        }
+
+        // 5. Step-entry gate at i > 0 (step 2+) NEVER downgrades takeover to stale_ref,
+        //    whether monitored via from_frame or takeover_active (deterministic, zero window-race).
+        {
+            let step: StepInput = serde_json::from_value(serde_json::json!({
+                "op": "click", "x": -29950, "y": -29975, "window_id": win.window_id
+            }))
+            .expect("parse click StepInput");
+            for (from_frame, takeover_active) in [(true, true), (false, true)] {
+                let mut input = InputController::new();
+                input.simulate_input(100, 100, 2000);
+                input.begin_batch();
+                input.watch(from_frame || takeover_active);
+                input.simulate_input(450, 320, 2600);
+                let blocked =
+                    check_step_entry_activity(1, from_frame, takeover_active, &input, &step)
+                        .expect("i > 0 takeover must block");
+                assert!(!blocked.pre_dispatch_frame_stale);
+                assert_eq!(blocked.stop_reason, "human_takeover");
+                assert_eq!(blocked.report.index, 2);
+                assert_eq!(blocked.report.status, "stopped");
+                assert_eq!(blocked.report.error_code, "human_takeover");
+            }
+        }
+
+        // 6. Takeover arriving independently during before_refresh OR after_refresh after a
+        //    completed monitored step still escalates stop_reason to human_takeover.
+        let single_wait_checked: ActParams = serde_json::from_value(serde_json::json!({
+            "steps": [{"op": "wait", "timeout_ms": 50, "checkpoint": true}]
+        }))
+        .expect("parse checked wait ActParams");
+        for (before_ref_sample, after_ref_sample) in [
+            (
+                (Some((500, 500)), Some(3500)),
+                (Some((100, 100)), Some(3000)),
+            ),
+            (
+                (Some((100, 100)), Some(3000)),
+                (Some((500, 500)), Some(3500)),
+            ),
+        ] {
+            backend.input.simulate_sequence([
+                (Some((100, 100)), Some(3000)), // begin_batch baseline
+                (Some((100, 100)), Some(3000)), // i == 0 pre-step check -> passes
+                (Some((100, 100)), Some(3000)), // i == 0 post-step check -> passes (step 1 ok)
+                before_ref_sample,              // before_refresh
+                after_ref_sample,               // after_refresh
+            ]);
+            backend.last_target_window = Some(win.clone());
+            backend.frame_pending = None;
+            let ref_tk = backend
+                .act(&single_wait_checked, &cancel)
+                .expect("act result");
+            assert_eq!(ref_tk.steps.len(), 1);
+            assert_eq!(ref_tk.steps[0].status, "ok");
+            assert_eq!(ref_tk.stop_reason, "human_takeover");
+        }
+
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn cooperative_quiet_window_blocks_busy_focus_without_takeover_and_skips_wait_on_invalid_target()
+     {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut backend = PlatformBackend::new().expect("init backend");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                -30000,
+                -30000,
+                100,
+                50,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create offscreen test window")
+        };
+        let win = window_info_for_hwnd(hwnd, HWND::default(), false)
+            .expect("query offscreen test window");
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. app(focus) on missing window fails immediately with not_found (0ms, no quiet wait!).
+        backend
+            .input
+            .set_quiet_max_wait_for_test(Duration::from_millis(60));
+        backend.input.simulate_quiet(input::QuietState::Busy);
+        let t0 = Instant::now();
+        let focus_missing: AppParams = serde_json::from_value(serde_json::json!({
+            "action": "focus",
+            "window_id": "w:deadbeef:999999:1"
+        }))
+        .expect("parse focus AppParams");
+        let Err(not_found) = backend.app(&focus_missing, &cancel) else {
+            panic!("expected not_found error for missing focus target");
+        };
+        assert_eq!(not_found.code, "not_found");
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        // 2. app(focus) on valid window while desktop stays busy times out with `blocked`
+        //    (targetless state, zero sends, NO human_takeover latch).
+        let sends_before = backend.input.total_send_count();
+        backend.input.simulate_input(100, 100, 1000);
+        backend.input.begin_batch();
+        backend.input.simulate_quiet(input::QuietState::Busy);
+        backend.last_target_window = Some(win.clone());
+        let focus_valid_app: AppParams = serde_json::from_value(serde_json::json!({
+            "action": "focus",
+            "window_id": win.window_id
+        }))
+        .expect("parse valid focus AppParams");
+        let Err(app_busy) = backend.app(&focus_valid_app, &cancel) else {
+            panic!("expected blocked error for busy app(focus)");
+        };
+        assert_eq!(app_busy.code, "blocked");
+        assert_eq!(app_busy.message, input::DESKTOP_BUSY_MSG);
+        assert!(backend.last_target_window.is_none());
+        assert_eq!(backend.input.total_send_count(), sends_before);
+        assert!(backend.input.ensure_not_taken_over().is_ok());
+
+        // 3. Standalone act([focus]) on valid window with busy desktop fails with `blocked`
+        //    (0 sends, targetless state, NO human_takeover latch).
+        backend.input.simulate_input(100, 100, 1000);
+        backend.input.simulate_quiet(input::QuietState::Busy);
+        backend.last_target_window = Some(win.clone());
+        let focus_act: ActParams = serde_json::from_value(serde_json::json!({
+            "steps": [{"op": "focus", "window_id": win.window_id}]
+        }))
+        .expect("parse standalone focus ActParams");
+        let focus_busy = backend.act(&focus_act, &cancel).expect("act result");
+        assert_eq!(focus_busy.stop_reason, "step_failed");
+        assert_eq!(focus_busy.steps.len(), 1);
+        assert_eq!(focus_busy.steps[0].error_code, "blocked");
+        assert_eq!(focus_busy.steps[0].detail, input::DESKTOP_BUSY_MSG);
+        assert!(focus_busy.state.target_window_id.is_empty());
+        assert!(backend.last_target_window.is_none());
+        assert_eq!(backend.input.total_send_count(), sends_before);
+        assert!(backend.input.ensure_not_taken_over().is_ok());
+
+        // 4. Standalone act([focus]) with stale/missing ref skips quiet wait and returns stale_ref immediately.
+        let stale_ref_focus: ActParams = serde_json::from_value(serde_json::json!({
+            "steps": [{"op": "focus", "ref": "e999"}]
+        }))
+        .expect("parse stale ref focus");
+        let stale_res = backend.act(&stale_ref_focus, &cancel).expect("act result");
+        assert_eq!(stale_res.stop_reason, "step_failed");
+        assert_eq!(stale_res.steps[0].error_code, "stale_ref");
+
+        // 5. Multi-step batch containing focus (e.g. [focus, wait]) skips standalone quiet wait
+        //    and enforces non-destructive ensure_desktop_not_busy() inside the focus arm (deterministic
+        //    even when host desktop has no foreground window, zero sends, NO human_takeover).
+        backend.input.simulate_input(100, 100, 1000);
+        backend.input.simulate_quiet(input::QuietState::Busy);
+        let mixed_focus: ActParams = serde_json::from_value(serde_json::json!({
+            "steps": [
+                {"op": "focus", "window_id": win.window_id},
+                {"op": "wait", "timeout_ms": 50}
+            ]
+        }))
+        .expect("parse multi-step focus+wait ActParams");
+        let mixed_res = backend.act(&mixed_focus, &cancel).expect("act result");
+        assert_eq!(mixed_res.steps.len(), 1);
+        assert_eq!(mixed_res.steps[0].op, "focus");
+        assert_eq!(mixed_res.steps[0].error_code, "blocked");
+        assert_eq!(mixed_res.steps[0].detail, input::DESKTOP_BUSY_MSG);
+        assert_eq!(mixed_res.stop_reason, "step_failed");
+        assert!(mixed_res.state.target_window_id.is_empty());
+        assert_eq!(backend.input.total_send_count(), sends_before);
+        assert!(backend.input.ensure_not_taken_over().is_ok());
+
+        // 5b. Mid-batch focus step (idx=2, quiet_already_checked=false) also enforces busy guard.
+        let focus_step: StepInput = serde_json::from_value(serde_json::json!({
+            "op": "focus", "window_id": win.window_id
+        }))
+        .expect("parse focus StepInput");
+        backend.input.simulate_input(100, 100, 1000);
+        backend.input.begin_batch();
+        backend.input.simulate_quiet(input::QuietState::Busy);
+        let baseline = InputBaseline {
+            window: None,
+            keyboard: None,
+        };
+        let (mid_rep, mid_stop) = *backend
+            .execute_one_step(
+                2,
+                &[focus_step],
+                &baseline,
+                StepAdmission {
+                    block_system_input: false,
+                    allow_elevated: false,
+                    quiet_already_checked: false,
+                    pinned_focus_window: None,
+                },
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(mid_rep.index, 2);
+        assert_eq!(mid_rep.error_code, "blocked");
+        assert_eq!(mid_rep.detail, input::DESKTOP_BUSY_MSG);
+        assert_eq!(mid_stop, "step_failed");
+        assert_eq!(backend.input.total_send_count(), sends_before);
+
+        // 6. Full [wait, focus] batch execution through backend.act(): step 1 wait succeeds,
+        //    step 2 focus enforces non-destructive busy check and stops with `blocked` (zero sends).
+        backend.input.simulate_input(100, 100, 1000);
+        backend.input.simulate_quiet(input::QuietState::Busy);
+        backend.simulated_foreground = Some(win.clone());
+        let wait_then_focus: ActParams = serde_json::from_value(serde_json::json!({
+            "steps": [
+                {"op": "wait", "timeout_ms": 50},
+                {"op": "focus", "window_id": win.window_id}
+            ]
+        }))
+        .expect("parse wait+focus ActParams");
+        let wf_res = backend.act(&wait_then_focus, &cancel).expect("act result");
+        assert_eq!(wf_res.steps.len(), 2);
+        assert_eq!(wf_res.steps[0].op, "wait");
+        assert_eq!(wf_res.steps[0].status, "ok");
+        assert_eq!(wf_res.steps[1].op, "focus");
+        assert_eq!(wf_res.steps[1].error_code, "blocked");
+        assert_eq!(wf_res.steps[1].detail, input::DESKTOP_BUSY_MSG);
+        assert_eq!(wf_res.stop_reason, "step_failed");
+        assert_eq!(backend.input.total_send_count(), sends_before);
+
+        // 7. Busy raw coordinate HID with a pending screenshot frame (from_frame=true, tick unchanged
+        //    so pre-dispatch freshness passes while QuietState::Busy simulates a held modifier key):
+        //    MUST block with `blocked` + DESKTOP_BUSY_MSG (0 sends, targetless state, NO takeover).
+        backend.input.simulate_input(100, 100, 1000);
+        backend.input.begin_batch();
+        backend.input.simulate_quiet(input::QuietState::Busy);
+        backend.last_target_window = Some(win.clone());
+        backend.frame_pending = Some(CapturedFrame {
+            keyboard: None,
+            window: win.clone(),
+        });
+        backend.simulated_foreground = Some(win.clone());
+        backend.simulated_point_window = Some(win.clone());
+        let framed_raw_click: ActParams = serde_json::from_value(serde_json::json!({
+            "steps": [{"op": "click", "x": -29950, "y": -29975, "window_id": win.window_id}]
+        }))
+        .expect("parse framed raw click");
+        let framed_busy = backend.act(&framed_raw_click, &cancel).expect("act result");
+        assert_eq!(framed_busy.stop_reason, "step_failed");
+        assert_eq!(framed_busy.steps.len(), 1);
+        assert_eq!(framed_busy.steps[0].error_code, "blocked");
+        assert_eq!(framed_busy.steps[0].detail, input::DESKTOP_BUSY_MSG);
+        assert!(framed_busy.state.target_window_id.is_empty());
+        assert!(backend.last_target_window.is_none());
+        assert_eq!(backend.input.total_send_count(), sends_before);
+        assert!(backend.input.ensure_not_taken_over().is_ok());
+        backend.simulated_foreground = None;
+        backend.simulated_point_window = None;
+
+        // 8. Target window destroyed during the quiet wait (even when another window of the same
+        //    app_id remains alive): BOTH app(focus) and standalone act([focus]) MUST fail closed
+        //    with `not_found` instead of re-resolving to the replacement window.
+        let spawn_offscreen = || unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("PinnedFocusTarget"),
+                WS_POPUP | WS_VISIBLE,
+                -30000,
+                -30000,
+                100,
+                50,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create offscreen target")
+        };
+        let hwnd_spare = spawn_offscreen();
+        backend.policy.allow_agent_host = true;
+
+        // 8a. app(focus) by app_id pins resolved hwnd_a; destroying hwnd_a during quiet wait fails closed.
+        let hwnd_a = spawn_offscreen();
+        let win_a = window_info_for_hwnd(hwnd_a, HWND::default(), false).expect("info a");
+        let resolved_a_hwnd = backend
+            .resolve_target_window(&win_a.app_id, "", "", &enumerate_windows())
+            .expect("resolve a")
+            .0;
+        let kill_a = resolved_a_hwnd.0 as usize;
+        backend.input.simulate_input(100, 100, 1000);
+        backend.input.simulate_quiet_sequence([
+            input::QuietState::Busy,
+            input::QuietState::Quiet { tick: 1000 },
+        ]);
+        backend.after_quiet_wait = Some(Box::new(move || unsafe {
+            let _ = DestroyWindow(HWND(kill_a as *mut std::ffi::c_void));
+        }));
+        let app_by_id: AppParams = serde_json::from_value(serde_json::json!({
+            "action": "focus",
+            "app_id": win_a.app_id
+        }))
+        .expect("parse app focus by app_id");
+        let Err(app_gone) = backend.app(&app_by_id, &cancel) else {
+            panic!(
+                "expected not_found when pinned app(focus) target disappeared during quiet wait"
+            );
+        };
+        assert_eq!(app_gone.code, "not_found");
+        unsafe {
+            let _ = DestroyWindow(hwnd_a);
+        }
+
+        // 8b. Standalone act([focus]) by app_id pins resolved hwnd_b; destroying it during quiet wait fails closed.
+        let hwnd_b = spawn_offscreen();
+        let win_b = window_info_for_hwnd(hwnd_b, HWND::default(), false).expect("info b");
+        let resolved_b_hwnd = backend
+            .resolve_target_window(&win_b.app_id, "", "", &enumerate_windows())
+            .expect("resolve b")
+            .0;
+        let kill_b = resolved_b_hwnd.0 as usize;
+        backend.input.simulate_input(100, 100, 1000);
+        backend.input.simulate_quiet_sequence([
+            input::QuietState::Busy,
+            input::QuietState::Quiet { tick: 1000 },
+        ]);
+        backend.after_quiet_wait = Some(Box::new(move || unsafe {
+            let _ = DestroyWindow(HWND(kill_b as *mut std::ffi::c_void));
+        }));
+        let act_by_id: ActParams = serde_json::from_value(serde_json::json!({
+            "steps": [{"op": "focus", "app_id": win_b.app_id}]
+        }))
+        .expect("parse standalone focus by app_id");
+        let act_gone = backend.act(&act_by_id, &cancel).expect("act result");
+        assert_eq!(act_gone.stop_reason, "step_failed");
+        assert_eq!(act_gone.steps.len(), 1);
+        assert_eq!(act_gone.steps[0].error_code, "not_found");
+        unsafe {
+            let _ = DestroyWindow(hwnd_b);
+            let _ = DestroyWindow(hwnd_spare);
+        }
+
+        // 9. Quiet-window Busy -> Quiet transition succeeds cleanly.
+        backend.input.simulate_input(100, 100, 1000);
+        backend.input.simulate_quiet_sequence([
+            input::QuietState::Busy,
+            input::QuietState::Quiet { tick: 1000 },
+        ]);
+        backend
+            .input
+            .wait_for_quiet_and_begin_batch(&cancel)
+            .unwrap();
+        assert_eq!(backend.input.send_count(), 0);
+
+        unsafe {
+            let _ = DestroyWindow(hwnd);
         }
     }
 }

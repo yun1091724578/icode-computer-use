@@ -167,6 +167,17 @@ def _constraints(state: p.DesktopState) -> str:
     return f" Protected {', '.join(refs[:8])}: separate click, current view_id, require ({checks})."
 
 
+def _has_direct_uia_controls(state: p.DesktopState) -> bool:
+    for el in state.elements:
+        if "disabled" in el.states:
+            continue
+        if any(pat in el.patterns for pat in ("invoke", "toggle", "select", "expand")):
+            return True
+        if "value" in el.patterns and "readonly" not in el.states:
+            return True
+    return False
+
+
 def render_state_header(state: p.DesktopState) -> str:
     plat = _one(state.platform or "desktop", 16)
     disp = state.display
@@ -190,7 +201,13 @@ def render_state_header(state: p.DesktopState) -> str:
             capture = (
                 "with screenshot=true" if "continuous_capture" in state.capabilities else "then use computer_observe"
             )
-            mode += f" hid=focus_required (focus once {capture}. If denied, ask the user to activate it.)"
+            if _has_direct_uia_controls(state):
+                mode += (
+                    " hid=focus_required (enabled UIA invoke/toggle/select/expand or writable type(clear=true) need "
+                    f"no preliminary focus click; for HID only, focus once {capture}. If denied, ask the user to activate it.)"
+                )
+            else:
+                mode += f" hid=focus_required (focus once {capture}. If denied, ask the user to activate it.)"
     if state.truncated_elements or state.observation_notes:
         mode += " uia=partial"
     elif state.elements and all(
@@ -215,7 +232,7 @@ def _render_element(el: p.UiElement) -> str:
         parts.append(f'= "{_one(el.value, 80, quote=True)}"')
     if states := [_one(s, 20) for s in el.states if s]:
         parts.append(" ".join(states))
-    patterns = [name for name in ("invoke", "toggle", "select", "value") if name in el.patterns]
+    patterns = [name for name in ("invoke", "toggle", "select", "expand", "value") if name in el.patterns]
     if patterns:
         parts.append("uia=" + ",".join(patterns))
         if "value" in patterns and not {"readonly", "disabled"}.intersection(el.states):

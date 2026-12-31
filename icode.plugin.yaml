@@ -5,6 +5,7 @@ description: Observe and control Windows desktop applications with a bundled nat
 version: 0.1.0
 executable_files:
   - bin/win-amd64/icode-cua-helper.exe
+  - bin/win-amd64/icode-cua-isolation-setup.exe
 settings:
   inline_screenshots: {type: boolean, default: false}
 inputs:

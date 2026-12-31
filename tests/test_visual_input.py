@@ -55,6 +55,42 @@ def test_no_controls_and_unknown_foreground_have_specific_recovery() -> None:
     assert "no_actionable_refs" not in render_state_header(
         replace(state, elements=(p.UiElement("e1", "button", "OK", patterns=("invoke",)),))
     )
+    uia_bg = render_state_header(
+        replace(
+            modern,
+            elements=(p.UiElement("e1", "button", "OK", patterns=("invoke",)),),
+        )
+    )
+    assert "hid=focus_required" in uia_bg
+    assert "need no preliminary focus click" in uia_bg
+    assert "for HID only" in uia_bg
+    for direct_el in (
+        p.UiElement("e1", "edit", "Name", patterns=("value",)),
+        p.UiElement("e1", "combobox", "Region", states=("expanded=false",), patterns=("expand",)),
+    ):
+        hdr = render_state_header(replace(modern, elements=(direct_el,)))
+        assert "need no preliminary focus click" in hdr
+    for non_direct in (
+        p.UiElement("e1", "button", "OK", states=("disabled",), patterns=("invoke",)),
+        p.UiElement("e1", "checkbox", "Opt", states=("disabled",), patterns=("toggle",)),
+        p.UiElement("e1", "combobox", "Locked", states=("disabled",), patterns=("expand",)),
+        p.UiElement("e1", "edit", "Locked", states=("readonly",), patterns=("value",)),
+    ):
+        hdr = render_state_header(replace(modern, elements=(non_direct,)))
+        assert "hid=focus_required" in hdr
+        assert "need no preliminary focus click" not in hdr
+    assert "need no preliminary focus click" not in render_state_header(modern)
+
+    # _render_element exposes uia=expand alongside expanded state.
+    from icode_computer_use.egress import render_view_section
+
+    view = render_view_section(
+        replace(
+            modern,
+            elements=(p.UiElement("e7", "combobox", "Country", states=("expanded=false",), patterns=("expand",)),),
+        )
+    )
+    assert "expanded=false" in view and "uia=expand" in view
 
 
 def test_focus_requires_confirmation_even_on_legacy_replies() -> None:

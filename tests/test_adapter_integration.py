@@ -1701,3 +1701,269 @@ def test_managed_binding_uses_bundled_helper_resource_and_allows_input_override(
     with pytest.raises(p.ComputerError) as err:
         adapter._owner(ctx_missing)
     assert err.value.code == "unavailable"
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+async def test_pre_dispatch_stale_frame_blocks_blind_replay_without_locking_invocation(
+    tmp_path: Path, incremental: bool
+) -> None:
+    """Real HelperDriver + JSONL wire test: pre-dispatch stale_ref clears target so neither expired
+    frame_id nor blind screen coordinates can replay without re-observing, while allowing immediate
+    re-observe + retry in the same invocation and keeping in-flight human_takeover latched.
+    """
+    import base64
+    import sys
+
+    from fake_driver import MINI_PNG
+
+    from icode_computer_use.helper.driver import HelperDriver
+
+    shot_b64 = base64.b64encode(MINI_PNG).decode("ascii")
+    helper_script = tmp_path / f"mock_stale_helper_{incremental}.py"
+    helper_script.write_text(
+        f"""import json, sys
+SHOT_B64 = {shot_b64!r}
+WIN = {{
+    "window_id": "w:1001",
+    "app_id": "demo",
+    "pid": 42,
+    "title": "Demo Window",
+    "process_name": "demo.exe",
+    "process_create_time": 17,
+    "bounds": {{"x": 100, "y": 200, "width": 50, "height": 50}},
+    "is_active": True,
+    "is_minimized": False,
+    "is_elevated": False,
+}}
+OTHER_WIN = {{
+    "window_id": "w:2002",
+    "app_id": "other",
+    "pid": 99,
+    "title": "Other Active Window",
+    "process_name": "other.exe",
+    "process_create_time": 18,
+    "bounds": {{"x": 0, "y": 0, "width": 500, "height": 500}},
+    "is_active": True,
+    "is_minimized": False,
+    "is_elevated": False,
+}}
+CAPS = ["targeted_hid", "continuous_capture", "delta_view"]
+act_count = 0
+for raw in sys.stdin:
+    req = json.loads(raw)
+    rid, method = req["id"], req["method"]
+    if method == "hello":
+        res = {{
+            "protocol_version": 2,
+            "capabilities": CAPS,
+            "state": {{"platform": "windows", "active_window": WIN, "windows": [WIN], "elements": []}},
+        }}
+    elif method == "app":
+        # Simulate a rejected focus reply that carries a different foreground window in state.
+        res = {{
+            "state": {{
+                "platform": "windows",
+                "target_window_id": "w:2002",
+                "active_window": OTHER_WIN,
+                "windows": [WIN, OTHER_WIN],
+                "elements": [],
+            }},
+            "warning": "Focus denied by Windows.",
+        }}
+    elif method == "observe":
+        res = {{
+            "state": {{
+                "platform": "windows",
+                "target_window_id": "w:1001",
+                "active_window": WIN,
+                "windows": [WIN],
+                "elements": [],
+            }},
+            "screenshot": {{
+                "data_base64": SHOT_B64,
+                "mime_type": "image/png",
+                "width": 50,
+                "height": 50,
+                "scale_factor": 1.0,
+                "origin_x": 100,
+                "origin_y": 200,
+                "zoom": 1,
+            }},
+        }}
+    elif method == "act":
+        steps = req["params"]["steps"]
+        if steps and steps[0]["op"] == "focus":
+            # Simulate a stopped/unavailable focus batch returning another foreground window in state.
+            res = {{
+                "state": {{
+                    "platform": "windows",
+                    "target_window_id": "w:2002",
+                    "active_window": OTHER_WIN,
+                    "windows": [WIN, OTHER_WIN],
+                    "elements": [],
+                }},
+                "steps": [{{
+                    "index": 1,
+                    "op": "focus",
+                    "status": "stopped",
+                    "target": "",
+                    "detail": "Window enumeration incomplete before step; stopping batch (fail-closed).",
+                    "error_code": "unavailable",
+                }}],
+                "stop_reason": "step_failed",
+                "warning": "Stopped batch because visible window enumeration was incomplete.",
+                "total_steps": len(steps),
+            }}
+        else:
+            act_count += 1
+            if act_count == 1:
+                # Pre-dispatch stale frame: targetless state, 0 sends, stop_reason=step_failed.
+                res = {{
+                    "state": {{
+                        "platform": "windows",
+                        "target_window_id": "",
+                        "active_window": WIN,
+                        "windows": [WIN],
+                        "elements": [],
+                    }},
+                    "steps": [{{
+                        "index": 1,
+                        "op": steps[0]["op"],
+                        "status": "error",
+                        "target": "",
+                        "detail": "Desktop input occurred while the observed frame was pending; no input was sent.",
+                        "error_code": "stale_ref",
+                    }}],
+                    "stop_reason": "step_failed",
+                    "warning": "",
+                    "total_steps": len(steps),
+                }}
+            elif act_count == 2:
+                res = {{
+                    "state": {{
+                        "platform": "windows",
+                        "target_window_id": "w:1001",
+                        "active_window": WIN,
+                        "windows": [WIN],
+                        "elements": [],
+                    }},
+                    "steps": [{{
+                        "index": 1,
+                        "op": steps[0]["op"],
+                        "status": "ok",
+                        "target": "",
+                        "detail": "",
+                        "error_code": "",
+                    }}],
+                    "stop_reason": "",
+                    "warning": "",
+                    "total_steps": len(steps),
+                }}
+            else:
+                res = {{
+                    "state": {{
+                        "platform": "windows",
+                        "target_window_id": "w:1001",
+                        "active_window": WIN,
+                        "windows": [WIN],
+                        "elements": [],
+                    }},
+                    "steps": [{{
+                        "index": 1,
+                        "op": steps[0]["op"],
+                        "status": "stopped",
+                        "target": "",
+                        "detail": "User moved mouse during click.",
+                        "error_code": "human_takeover",
+                    }}],
+                    "stop_reason": "human_takeover",
+                    "warning": "Aborted remaining steps because physical human input was detected.",
+                    "total_steps": len(steps),
+                }}
+    elif method == "release_held_inputs":
+        res = {{"released": True}}
+    elif method == "shutdown":
+        sys.stdout.write(json.dumps({{"id": rid, "ok": True, "result": {{"shutdown": True}}}}) + "\\n")
+        sys.stdout.flush()
+        break
+    else:
+        res = {{"state": {{"platform": "windows", "active_window": WIN, "windows": [WIN], "elements": []}}}}
+    sys.stdout.write(json.dumps({{"id": rid, "ok": True, "result": res}}) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    cfg = ComputerConfig(
+        lease_dir=str(tmp_path / f"lease-stale-wire-{incremental}"),
+        incremental=incremental,
+    )
+    configure_driver_factory(
+        lambda owner, conf: HelperDriver(owner, conf, helper_argv=[sys.executable, "-u", str(helper_script)]),
+        cfg,
+    )
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        session_id=f"s-stale-wire-{incremental}",
+        invocation_type="turn",
+        invocation_id=f"turn-stale-wire-{incremental}",
+    )
+
+    obs1 = await computer_observe(ctx, window_id="w:1001", mode="screenshot")
+    assert isinstance(obs1, str) and "frame_id=" in obs1
+    frame1 = obs1.split("frame_id=", 1)[1].split()[0]
+
+    # 1. Pre-dispatch stale frame raises stale_ref (no input sent) WITHOUT latching human_takeover.
+    with pytest.raises(ToolError) as stale_err:
+        await computer_act(ctx, [{"op": "click", "x": 10, "y": 10}], frame_id=frame1)
+    assert stale_err.value.code == "stale_ref"
+    assert "no input was sent" in str(stale_err.value)
+    assert "Observe before retrying." in str(stale_err.value)
+
+    # 2. Reusing expired frame_id raises stale_ref (never reaches helper).
+    with pytest.raises(ToolError, match="Image expired") as expired_err:
+        await computer_act(ctx, [{"op": "click", "x": 10, "y": 10}], frame_id=frame1)
+    assert expired_err.value.code == "stale_ref"
+
+    # 3. Blind screen-coordinate replay (omitting frame_id) without intervening observe is BLOCKED!
+    with pytest.raises(ToolError, match="observe it by window_id") as blind_err:
+        await computer_act(ctx, [{"op": "click", "x": 110, "y": 210}])
+    assert blind_err.value.code == "blocked"
+
+    # 3b. A rejected computer_app(focus) whose reply carries a different foreground window
+    #     must NOT silently publish that window or re-enable blind screen-coordinate replay!
+    with pytest.raises(ToolError) as focus_err:
+        await computer_app(ctx, action="focus", window_id="w:1001")
+    assert focus_err.value.code == "occluded"
+    with pytest.raises(ToolError, match="observe it by window_id") as still_blocked:
+        await computer_act(ctx, [{"op": "click", "x": 110, "y": 210}])
+    assert still_blocked.value.code == "blocked"
+
+    # 3c. A stopped/unavailable focus batch on a targetless driver (0 steps ok) must also
+    #     preserve targetless state and never re-enable blind screen-coordinate replay!
+    stopped_focus = await computer_act(ctx, [{"op": "focus", "window_id": "w:1001"}])
+    assert isinstance(stopped_focus, str) and "[stopped:step_failed]" in stopped_focus
+    with pytest.raises(ToolError, match="observe it by window_id") as still_blocked_2:
+        await computer_act(ctx, [{"op": "click", "x": 110, "y": 210}])
+    assert still_blocked_2.value.code == "blocked"
+
+    # 4. Same invocation immediately re-observes and succeeds cleanly (no lockout!).
+    obs2 = await computer_observe(ctx, window_id="w:1001", mode="screenshot")
+    assert isinstance(obs2, str) and "frame_id=" in obs2
+    frame2 = obs2.split("frame_id=", 1)[1].split()[0]
+    assert frame2 != frame1
+    ok_res = await computer_act(ctx, [{"op": "click", "x": 10, "y": 10}], frame_id=frame2)
+    assert isinstance(ok_res, str) and "ok=1/1" in ok_res
+
+    # 5. A real in-flight human_takeover in the same invocation STILL latches and blocks control.
+    obs3 = await computer_observe(ctx, window_id="w:1001", mode="screenshot")
+    assert isinstance(obs3, str) and "frame_id=" in obs3
+    frame3 = obs3.split("frame_id=", 1)[1].split()[0]
+    tk_res = await computer_act(ctx, [{"op": "click", "x": 10, "y": 10}], frame_id=frame3)
+    assert isinstance(tk_res, str) and "[stopped:human_takeover]" in tk_res
+    with pytest.raises(ToolError) as locked:
+        await computer_wait(ctx, until="delay", timeout_ms=100)
+    assert locked.value.code == "human_takeover"
+    await computer_close(ctx)

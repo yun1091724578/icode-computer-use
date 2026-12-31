@@ -402,6 +402,7 @@ class HelperDriver:
         require_full_refresh: bool = False,
     ) -> p.ActionOutcome:
         baseline = self._state if self._config.incremental else None
+        had_target = bool(self._state and self._state.target_window_id)
         res = await self._rpc(
             "act",
             {
@@ -417,6 +418,10 @@ class HelperDriver:
             },
         )
         outcome = w.parse_batch(res, p.DesktopState(), steps)
+        if outcome.preflight_failure is not None or (
+            not had_target and not any(r.status == "ok" for r in outcome.steps)
+        ):
+            return replace(outcome, state=w.parse_state(res.get("state"), baseline=baseline))
         return replace(outcome, state=self._publish(res, baseline=baseline))
 
     async def app(
@@ -432,7 +437,8 @@ class HelperDriver:
                 "allow_elevated": self._config.allow_elevated,
             },
         )
-        return w.parse_app(res, self._publish(res), action, window_id)
+        outcome = w.parse_app(res, w.parse_state(res.get("state")), action, window_id)
+        return replace(outcome, state=self._publish(res))
 
     async def clipboard(self, *, action: p.ClipboardAction, text: str = "") -> p.ClipboardOutcome:
         res = await self._rpc("clipboard", {"action": action, "text": text})

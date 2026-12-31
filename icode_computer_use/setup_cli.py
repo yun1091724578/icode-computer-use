@@ -39,6 +39,7 @@ from .helper.process import (
 )
 from .policy import scrub_child_env
 from .protocol import ComputerError
+from .sessions.isolation import enable_child_session_elevated, probe_isolation_status
 
 _MAX_BINARY_BYTES = 64 * 1024 * 1024  # 64 MiB ceiling for helper binaries
 _MAX_STDERR_BYTES = 64 * 1024  # 64 KiB diagnostic retention cap while draining stderr to EOF
@@ -342,7 +343,36 @@ def _cmd_check(configured_path: str) -> int:
     except OSError as exc:
         return _file_op_error("read", helper, exc)
     print(f"OK: {resolved} (source={source}, {detail}, sha256={digest})")
+    iso = probe_isolation_status()
+    if iso.prerequisites_ready:
+        print(f"Isolation: child_session prerequisites_ready (edition={iso.edition}, TermService=running)")
+    elif iso.supported:
+        print(
+            f"Isolation: local_cooperative (Child Session supported on {iso.edition}; "
+            "run 'icode-cua-setup --enable-isolation' to enable prerequisites)"
+        )
+    else:
+        print(f"Isolation: local_cooperative ({iso.reason})")
     return 0
+
+
+def _cmd_enable_isolation(*, allow_enable_service: bool) -> int:
+    status = probe_isolation_status()
+    if status.supported and not status.prerequisites_ready and status.elevated is not True:
+        changes = ["Start Windows service 'TermService' (if stopped)", "Call WTSEnableChildSessions(TRUE)"]
+        if allow_enable_service and status.service_start_type in {"disabled", "unknown"}:
+            changes.insert(0, "Set 'TermService' startup type to Manual (Demand Start) if currently Disabled")
+        print("Requesting Windows UAC elevation for Child Session prerequisites:")
+        for item in changes:
+            print(f"  - {item}")
+        print("  (Firewall rules, fDenyTSConnections, and NLA settings will NOT be modified.)")
+    ok, message, updated = enable_child_session_elevated(allow_enable_service=allow_enable_service)
+    stream = sys.stdout if ok else sys.stderr
+    prefix = "OK" if ok else "INFO"
+    print(f"{prefix}: {message}", file=stream)
+    if not ok and not updated.prerequisites_ready:
+        print("Fallback: local_cooperative mode remains active with zero configuration.", file=stream)
+    return 0 if ok else 1
 
 
 def _find_manifest(source_dir: str) -> Path | None:
@@ -512,6 +542,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     group.add_argument("--build", action="store_true", help="Compile native/cua-helper with cargo and install it")
     group.add_argument("--install-from", metavar="PATH_OR_HTTPS_URL", help="Install a prebuilt helper binary")
     group.add_argument("--uninstall", action="store_true", help="Remove the user-installed helper binary")
+    group.add_argument(
+        "--enable-isolation",
+        action="store_true",
+        help="Enable Windows RDP Child Session prerequisites via official UAC (falls back cleanly if unsupported)",
+    )
     parser.add_argument("--source-dir", default="", help="Path to native/cua-helper directory (with --build)")
     parser.add_argument("--sha256", default="", help="Expected SHA-256 hex digest (required for https:// URLs)")
     parser.add_argument(
@@ -522,6 +557,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--no-probe", action="store_true", help="Skip hello/shutdown handshake verification after install"
     )
+    parser.add_argument(
+        "--allow-enable-service",
+        action="store_true",
+        help="With --enable-isolation, explicitly permit changing a disabled TermService to Manual (Demand Start)",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     install_dir = Path(args.install_dir).expanduser() if args.install_dir else default_user_helper_dir()
 
@@ -531,6 +571,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_install_from(args.install_from, args.sha256, install_dir, skip_probe=args.no_probe)
     if args.uninstall:
         return _cmd_uninstall(install_dir)
+    if args.enable_isolation:
+        return _cmd_enable_isolation(allow_enable_service=args.allow_enable_service)
     return _cmd_check(os.environ.get("ICODE_CUA_HELPER", ""))
 
 

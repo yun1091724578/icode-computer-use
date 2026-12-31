@@ -28,6 +28,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -37,7 +38,8 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetLastInputInfo, IsWindowEnabled, LASTINPUTINFO,
+    GetAsyncKeyState, GetLastInputInfo, IsWindowEnabled, LASTINPUTINFO, VK_CONTROL, VK_LBUTTON,
+    VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
@@ -521,6 +523,30 @@ pub(super) fn get_last_input_tick() -> Option<u32> {
         };
         GetLastInputInfo(&mut info).as_bool().then_some(info.dwTime)
     }
+}
+
+pub(super) fn get_tick_count() -> u32 {
+    unsafe { GetTickCount() }
+}
+
+/// True if the physical user is currently holding a mouse button or modifier key.
+/// Never synthesizes or releases user-held inputs.
+pub(super) fn any_user_input_key_held() -> bool {
+    const CHECK_VKS: [u16; 10] = [
+        VK_LBUTTON.0,
+        VK_RBUTTON.0,
+        VK_MBUTTON.0,
+        VK_XBUTTON1.0,
+        VK_XBUTTON2.0,
+        VK_SHIFT.0,
+        VK_CONTROL.0,
+        VK_MENU.0,
+        VK_LWIN.0,
+        VK_RWIN.0,
+    ];
+    CHECK_VKS
+        .iter()
+        .any(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
 }
 
 pub(super) const FOCUS_REQUIRED: &str = "Foreground focus unconfirmed. Stop. Do not retry or use shell input. Ask the user to bring the target forward, then observe it again.";

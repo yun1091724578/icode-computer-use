@@ -23,7 +23,10 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
 use super::polling::sleep_cancellable;
 use super::target::KeyboardTarget;
-use super::windows_util::{foreground_root_matches, get_last_input_tick, is_point_occluded};
+use super::windows_util::{
+    any_user_input_key_held, foreground_root_matches, get_last_input_tick, get_tick_count,
+    is_point_occluded,
+};
 use crate::protocol::HelperError;
 
 // A step may span several sends. Recheck focus after pointer motion and before
@@ -44,6 +47,76 @@ fn check_destination(hwnd: HWND, (x, y): (i32, i32)) -> Result<(), HelperError> 
 const WHEEL_DELTA: i32 = 120;
 const TAKEOVER_CURSOR_PX: i32 = 12;
 const TYPE_CHUNK_UNITS: usize = 8;
+pub(super) const QUIET_WINDOW_MS: u32 = 400;
+const QUIET_MAX_WAIT_MS: u64 = 2000;
+const QUIET_POLL_MS: u64 = 25;
+pub(super) const DESKTOP_BUSY_MSG: &str = "Desktop is busy with user input. No focus change or input was sent. Yield to the user and observe again before continuing.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QuietState {
+    Quiet { tick: u32 },
+    Busy,
+    Unavailable,
+}
+
+fn desktop_idle_ms(last_tick: u32, now_tick: u32) -> Option<u32> {
+    let delta = now_tick.wrapping_sub(last_tick);
+    // Reject non-monotonic / future ticks (delta >= 2^31) instead of treating skew as 24+ days idle.
+    (delta < 0x8000_0000).then_some(delta)
+}
+
+fn evaluate_quiet_state(
+    last_tick: Option<u32>,
+    now_tick: u32,
+    user_key_held: bool,
+    quiet_ms: u32,
+) -> QuietState {
+    let Some(tick) = last_tick else {
+        return QuietState::Unavailable;
+    };
+    if user_key_held {
+        return QuietState::Busy;
+    }
+    match desktop_idle_ms(tick, now_tick) {
+        Some(idle) if idle >= quiet_ms => QuietState::Quiet { tick },
+        _ => QuietState::Busy,
+    }
+}
+
+fn wait_for_quiet_with(
+    max_wait: Duration,
+    cancel: &AtomicBool,
+    mut now: impl FnMut() -> Instant,
+    mut sample: impl FnMut() -> QuietState,
+    mut sleep: impl FnMut(u64) -> bool,
+) -> Result<u32, HelperError> {
+    let deadline = now() + max_wait;
+    loop {
+        before_input(cancel)?;
+        match sample() {
+            QuietState::Quiet { tick } => return Ok(tick),
+            QuietState::Unavailable => {
+                return Err(HelperError::new(
+                    "unavailable",
+                    "Cannot verify desktop user input baseline or live input state (fail-closed).",
+                ));
+            }
+            QuietState::Busy => {
+                let remaining = deadline.saturating_duration_since(now());
+                if remaining.is_zero() {
+                    return Err(HelperError::new("blocked", DESKTOP_BUSY_MSG));
+                }
+                let step_ms = remaining.as_millis().clamp(1, u128::from(QUIET_POLL_MS)) as u64;
+                if sleep(step_ms) {
+                    return Err(HelperError::new(
+                        "unavailable",
+                        "Operation cancelled while waiting for idle desktop.",
+                    ));
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct InputSample {
@@ -71,6 +144,11 @@ pub struct InputController {
     held_left_mouse: bool,
     held_right_mouse: bool,
     sends: usize,
+    last_synthetic_tick: Option<(u32, Instant)>,
+    #[cfg(test)]
+    total_sends: usize,
+    #[cfg(test)]
+    quiet_max_wait_override: std::cell::Cell<Option<Duration>>,
     last_known_cursor: Option<(i32, i32)>,
     last_input_tick: std::cell::Cell<Option<u32>>,
     // UIA can activate its own root during a blocking call. Neither losing
@@ -84,6 +162,10 @@ pub struct InputController {
     simulated_input: std::cell::Cell<Option<InputSample>>,
     #[cfg(test)]
     simulated_sequence: std::cell::RefCell<std::collections::VecDeque<InputSample>>,
+    #[cfg(test)]
+    simulated_quiet: std::cell::Cell<Option<QuietState>>,
+    #[cfg(test)]
+    simulated_quiet_sequence: std::cell::RefCell<std::collections::VecDeque<QuietState>>,
 }
 
 fn guarded_check<T>(
@@ -123,6 +205,11 @@ impl InputController {
             held_left_mouse: false,
             held_right_mouse: false,
             sends: 0,
+            last_synthetic_tick: None,
+            #[cfg(test)]
+            total_sends: 0,
+            #[cfg(test)]
+            quiet_max_wait_override: None.into(),
             last_known_cursor: None,
             last_input_tick: None.into(),
             monitoring: false.into(),
@@ -131,7 +218,28 @@ impl InputController {
             simulated_input: None.into(),
             #[cfg(test)]
             simulated_sequence: std::cell::RefCell::new(std::collections::VecDeque::new()),
+            #[cfg(test)]
+            simulated_quiet: None.into(),
+            #[cfg(test)]
+            simulated_quiet_sequence: std::cell::RefCell::new(std::collections::VecDeque::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_quiet(&self, state: QuietState) {
+        self.simulated_quiet_sequence.borrow_mut().clear();
+        self.simulated_quiet.set(Some(state));
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_quiet_sequence(&self, states: impl IntoIterator<Item = QuietState>) {
+        self.simulated_quiet.set(None);
+        *self.simulated_quiet_sequence.borrow_mut() = states.into_iter().collect();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_quiet_max_wait_for_test(&self, max_wait: Duration) {
+        self.quiet_max_wait_override.set(Some(max_wait));
     }
 
     #[cfg(test)]
@@ -212,6 +320,115 @@ impl InputController {
         let sample = self.sample_input();
         self.last_known_cursor = sample.cursor;
         self.last_input_tick.set(sample.tick);
+        if self.last_synthetic_tick.is_some_and(|(tick, at)| {
+            Some(tick) != sample.tick || at.elapsed() > Duration::from_secs(2)
+        }) {
+            self.last_synthetic_tick = None;
+        }
+    }
+
+    fn quiet_max_wait(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = self.quiet_max_wait_override.get() {
+            return d;
+        }
+        Duration::from_millis(QUIET_MAX_WAIT_MS)
+    }
+
+    fn user_key_held(&self) -> bool {
+        #[cfg(test)]
+        if self.simulated_quiet.get().is_some()
+            || !self.simulated_quiet_sequence.borrow().is_empty()
+            || self.simulated_input.get().is_some()
+            || !self.simulated_sequence.borrow().is_empty()
+        {
+            return false;
+        }
+        any_user_input_key_held()
+    }
+
+    fn sample_quiet_state(&self) -> QuietState {
+        #[cfg(test)]
+        {
+            if let Some(state) = self.simulated_quiet_sequence.borrow_mut().pop_front() {
+                return state;
+            }
+            if let Some(state) = self.simulated_quiet.get() {
+                return state;
+            }
+            if let Some(sample) = self.simulated_input.get() {
+                return match sample.tick {
+                    Some(tick) => QuietState::Quiet { tick },
+                    None => QuietState::Unavailable,
+                };
+            }
+            if !self.simulated_sequence.borrow().is_empty() {
+                return QuietState::Quiet {
+                    tick: self.last_input_tick.get().unwrap_or(0),
+                };
+            }
+        }
+        // Sample GetLastInputInfo BEFORE GetTickCount so tick ordering matches Windows time.
+        let last_tick = get_last_input_tick();
+        let now_tick = get_tick_count();
+        let held = any_user_input_key_held();
+        evaluate_quiet_state(last_tick, now_tick, held, QUIET_WINDOW_MS)
+    }
+
+    /// Wait cooperatively for a brief idle desktop window BEFORE establishing a fresh batch baseline.
+    /// Re-verifies that no user input slipped into the gap between quiet detection and `begin_batch()`.
+    pub(super) fn wait_for_quiet_and_begin_batch(
+        &mut self,
+        cancel: &AtomicBool,
+    ) -> Result<(), HelperError> {
+        let deadline = Instant::now() + self.quiet_max_wait();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let quiet_tick = wait_for_quiet_with(
+                remaining,
+                cancel,
+                Instant::now,
+                || self.sample_quiet_state(),
+                |ms| sleep_cancellable(ms, cancel),
+            )?;
+            self.begin_batch();
+            if self.last_input_tick.get() == Some(quiet_tick) && !self.user_key_held() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(HelperError::new("blocked", DESKTOP_BUSY_MSG));
+            }
+            if sleep_cancellable(QUIET_POLL_MS, cancel) {
+                return Err(HelperError::new(
+                    "unavailable",
+                    "Operation cancelled while waiting for idle desktop.",
+                ));
+            }
+        }
+    }
+
+    /// Non-destructive busy check before dynamic HID fallback or global input.
+    /// Never calls `begin_batch()` and never clears existing takeover/monitoring state.
+    /// Accounts for this batch's own acknowledged synthetic input so step N+1 is never
+    /// blocked by step N's `SendInput` tick, while physical user activity/held keys still block.
+    pub(super) fn ensure_desktop_not_busy(&self) -> Result<(), HelperError> {
+        self.ensure_not_taken_over()?;
+        if let Some((syn_tick, syn_at)) = self.last_synthetic_tick
+            && syn_at.elapsed() <= Duration::from_secs(2)
+            && self.last_input_tick.get() == Some(syn_tick)
+            && !self.has_held_inputs()
+            && !self.user_key_held()
+        {
+            return Ok(());
+        }
+        match self.sample_quiet_state() {
+            QuietState::Quiet { .. } => Ok(()),
+            QuietState::Busy => Err(HelperError::new("blocked", DESKTOP_BUSY_MSG)),
+            QuietState::Unavailable => Err(HelperError::new(
+                "unavailable",
+                "Cannot verify desktop user input baseline or live input state (fail-closed).",
+            )),
+        }
     }
 
     pub(super) fn watch(&self, exposed: bool) -> bool {
@@ -252,6 +469,24 @@ impl InputController {
 
     pub(super) fn send_count(&self) -> usize {
         self.sends
+    }
+
+    pub(super) fn reset_batch_sends(&mut self) {
+        self.sends = 0;
+    }
+
+    pub(super) fn is_clear_and_idle(&self) -> bool {
+        self.latched.get() == Activity::Clear && !self.has_held_inputs() && self.sends == 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_prior_hid_send(&mut self) {
+        self.sends += 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_send_count(&self) -> usize {
+        self.total_sends
     }
 
     /// While any input or validation remains, every change interrupts. After a
@@ -323,6 +558,10 @@ impl InputController {
             // Leave the original tick in force through refresh: the child can
             // lose focus after the first check without another physical event.
             // Never absorb input that arrived while verifying the final sample.
+            // Intentionally do NOT promote this ambiguous readback tick into
+            // `last_synthetic_tick`: LastInputInfo cannot distinguish delayed
+            // injected messages from physical typing in the same focused edit,
+            // so the next fresh batch stays conservative on busy checks.
             if matches!(phase, Readback::AfterRefresh) {
                 self.last_input_tick.set(Some(sampled));
             }
@@ -354,8 +593,13 @@ impl InputController {
     fn record_synthetic_state(&mut self) {
         // A key, wheel or button transition cannot authorize a pointer move.
         self.sends += 1;
+        #[cfg(test)]
+        {
+            self.total_sends += 1;
+        }
         if let Some(tick) = self.sample_tick() {
             self.last_input_tick.set(Some(tick));
+            self.last_synthetic_tick = Some((tick, Instant::now()));
         }
     }
 
@@ -2426,4 +2670,171 @@ fn coordinate_drag_verifies_frame_geometry_across_moves_and_before_release() {
         assert_eq!(ops_allowed.presses, 1);
         assert_eq!(ops_allowed.releases, 1);
     }
+}
+
+#[test]
+fn desktop_idle_ms_and_quiet_state_handle_wraparound_future_ticks_and_held_keys() {
+    // Normal elapsed and 49.7-day u32 wraparound.
+    assert_eq!(desktop_idle_ms(1000, 1500), Some(500));
+    assert_eq!(desktop_idle_ms(u32::MAX - 100, 350), Some(451));
+    assert_eq!(desktop_idle_ms(500, 500), Some(0));
+    // Non-monotonic / future last-input tick (delta >= 2^31) must never look idle for 24+ days.
+    assert_eq!(desktop_idle_ms(1000, 999), None);
+    assert_eq!(desktop_idle_ms(0, 0x8000_0000), None);
+
+    assert_eq!(
+        evaluate_quiet_state(None, 2000, false, 400),
+        QuietState::Unavailable
+    );
+    assert_eq!(
+        evaluate_quiet_state(Some(1700), 2000, false, 400),
+        QuietState::Busy
+    );
+    assert_eq!(
+        evaluate_quiet_state(Some(1600), 2000, false, 400),
+        QuietState::Quiet { tick: 1600 }
+    );
+    // Holding a mouse button or modifier key while paused still reports Busy.
+    assert_eq!(
+        evaluate_quiet_state(Some(1000), 2000, true, 400),
+        QuietState::Busy
+    );
+    // Future tick reports Busy rather than Quiet.
+    assert_eq!(
+        evaluate_quiet_state(Some(2005), 2000, false, 400),
+        QuietState::Busy
+    );
+}
+
+#[test]
+fn wait_for_quiet_and_busy_guard_yield_cancel_and_preserve_takeover_latch() {
+    use std::cell::Cell;
+
+    let cancel = AtomicBool::new(false);
+    let clock = Cell::new(Instant::now());
+    let mut seq = std::collections::VecDeque::from([
+        QuietState::Busy,
+        QuietState::Busy,
+        QuietState::Quiet { tick: 4200 },
+    ]);
+    let sleeps = Cell::new(0usize);
+    let tick = wait_for_quiet_with(
+        Duration::from_millis(2000),
+        &cancel,
+        || clock.get(),
+        || seq.pop_front().unwrap_or(QuietState::Busy),
+        |ms| {
+            sleeps.set(sleeps.get() + 1);
+            clock.set(clock.get() + Duration::from_millis(ms));
+            false
+        },
+    )
+    .unwrap();
+    assert_eq!(tick, 4200);
+    assert_eq!(sleeps.get(), 2);
+
+    // Continuous activity past max_wait returns `blocked` (never human_takeover).
+    let clock2 = Cell::new(Instant::now());
+    let err = wait_for_quiet_with(
+        Duration::from_millis(60),
+        &cancel,
+        || clock2.get(),
+        || QuietState::Busy,
+        |ms| {
+            clock2.set(clock2.get() + Duration::from_millis(ms));
+            false
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "blocked");
+    assert_eq!(err.message, DESKTOP_BUSY_MSG);
+
+    // Sampling failure fails closed with unavailable.
+    let unavail = wait_for_quiet_with(
+        Duration::from_millis(200),
+        &cancel,
+        Instant::now,
+        || QuietState::Unavailable,
+        |_| false,
+    )
+    .unwrap_err();
+    assert_eq!(unavail.code, "unavailable");
+
+    // Cancellation during sleep returns unavailable promptly.
+    let cancel_flag = AtomicBool::new(false);
+    let cancelled = wait_for_quiet_with(
+        Duration::from_millis(2000),
+        &cancel_flag,
+        Instant::now,
+        || QuietState::Busy,
+        |_| {
+            cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        },
+    )
+    .unwrap_err();
+    assert_eq!(cancelled.code, "unavailable");
+
+    // ensure_desktop_not_busy never resets sends/monitoring and preserves prior human_takeover latch.
+    let mut ctrl = InputController::new();
+    ctrl.simulate_input(100, 100, 1000);
+    ctrl.begin_batch();
+    ctrl.watch(true);
+    ctrl.simulate_quiet(QuietState::Busy);
+    let busy = ctrl.ensure_desktop_not_busy().unwrap_err();
+    assert_eq!(busy.code, "blocked");
+    assert!(ctrl.watch(false));
+
+    // Own acknowledged synthetic HID tick must NOT block step N+1 (even within 400 ms),
+    // while a new physical user tick still triggers human_takeover immediately.
+    ctrl.simulate_input(100, 100, 1200);
+    ctrl.record_synthetic_state();
+    ctrl.simulate_quiet(QuietState::Busy);
+    ctrl.ensure_desktop_not_busy().unwrap();
+    assert_eq!(ctrl.send_count(), 1);
+
+    // A confirmed physical takeover ALWAYS wins over Busy and own synthetic tick.
+    ctrl.simulate_input(400, 400, 1500);
+    let tk = ctrl.ensure_desktop_not_busy().unwrap_err();
+    assert_eq!(tk.code, "human_takeover");
+
+    // Post-begin_batch gap race: if user input slips in between quiet detection and begin_batch(),
+    // wait_for_quiet_and_begin_batch re-checks and blocks on deadline instead of swallowing it.
+    let mut race = InputController::new();
+    race.set_quiet_max_wait_for_test(Duration::from_millis(60));
+    race.simulate_quiet(QuietState::Quiet { tick: 5000 });
+    race.simulate_input(100, 100, 5050); // tick changed before begin_batch() sampled it!
+    let race_err = race.wait_for_quiet_and_begin_batch(&cancel).unwrap_err();
+    assert_eq!(race_err.code, "blocked");
+
+    // Delayed AfterRefresh readback acknowledgement followed by a fresh batch:
+    // direct synthetic tick T1 is preserved across reset_batch_sends()/begin_batch(),
+    // whereas an ambiguous delayed AfterRefresh tick T2 != T1 is NOT promoted into
+    // last_synthetic_tick, so the next fresh batch stays conservative (blocked while Busy,
+    // no human_takeover latch) and proceeds cleanly once Quiet.
+    let mut delayed = InputController::new();
+    delayed.simulate_input(100, 100, 2000);
+    delayed.begin_batch();
+    delayed.simulate_input(100, 100, 2100);
+    delayed.record_synthetic_state();
+    // Follow-up framed batch still at direct synthetic tick 2100 is not self-blocked.
+    delayed.reset_batch_sends();
+    delayed.simulate_quiet(QuietState::Busy);
+    delayed.ensure_desktop_not_busy().unwrap();
+
+    // Now simulate delayed AfterRefresh readback advancing tick to ambiguous 2150.
+    delayed.simulate_input(100, 100, 2150);
+    assert_eq!(
+        delayed.check_activity_with(Readback::AfterRefresh, || true),
+        Activity::Clear
+    );
+    // Next fresh batch starts at ambiguous tick 2150: conservative Busy check blocks (not takeover).
+    delayed.begin_batch();
+    delayed.simulate_quiet(QuietState::Busy);
+    let delayed_busy = delayed.ensure_desktop_not_busy().unwrap_err();
+    assert_eq!(delayed_busy.code, "blocked");
+    assert!(delayed.ensure_not_taken_over().is_ok());
+    // Once desktop is quiet at tick 2150, fresh batch proceeds cleanly.
+    delayed.simulate_quiet(QuietState::Quiet { tick: 2150 });
+    delayed.ensure_desktop_not_busy().unwrap();
 }
