@@ -19,7 +19,7 @@ icode plugin configure yun1091724578/computer-use --scope user --consumer Code -
 
 > **No Git installed?** Install directly from the GitHub Release `.icode-plugin.zip` instead:
 > ```powershell
-> icode plugin install https://github.com/yun1091724578/icode-computer-use/releases/download/v0.1.0/icode-computer-use-v0.1.0.icode-plugin.zip --scope user --inactive
+> icode plugin install https://github.com/yun1091724578/icode-computer-use/releases/download/v0.2.0/icode-computer-use-v0.2.0.icode-plugin.zip --scope user --inactive
 > icode plugin configure yun1091724578/computer-use --scope user --consumer Code --attach extensions=extension/computer
 > ```
 
@@ -67,7 +67,7 @@ Build a single platform wheel that bundles the compiled `icode-cua-helper` binar
 
 ```bash
 python scripts/build_wheel.py --bundle-helper --build-rust --out-dir dist
-uv pip install --python <iCode-environment-Python> --no-deps dist/icode_computer_use-0.1.0-py3-none-win_amd64.whl
+uv pip install --python <iCode-environment-Python> --no-deps dist/icode_computer_use-0.2.0-py3-none-win_amd64.whl
 ```
 
 ### Option B — Pure-Python wheel + standalone helper setup
@@ -77,7 +77,7 @@ uv pip install --python <iCode-environment-Python> --no-deps dist/icode_computer
 ```bash
 uv pip install --no-deps -e .
 # or from a built wheel:
-uv pip install dist/icode_computer_use-0.1.0-py3-none-any.whl
+uv pip install dist/icode_computer_use-0.2.0-py3-none-any.whl
 ```
 
 2. Build or install the standalone native helper (`icode-cua-helper`):

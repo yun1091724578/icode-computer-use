@@ -48,7 +48,7 @@ jobs:
           uv sync
           Pop-Location
 
-          $tag = if ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}" } else { "v0.1.0-dev" }
+          $tag = if ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}" } else { "v0.2.0-dev" }
           New-Item -ItemType Directory -Path dist -Force | Out-Null
 
           $builtExe = "native/cua-helper/target/release/icode-cua-helper.exe"

@@ -2,7 +2,7 @@ plugin_api: 1
 id: yun1091724578/computer-use
 name: Computer Use
 description: Observe and control Windows desktop applications with a bundled native helper.
-version: 0.1.0
+version: 0.2.0
 executable_files:
   - bin/win-amd64/icode-cua-helper.exe
   - bin/win-amd64/icode-cua-isolation-setup.exe
