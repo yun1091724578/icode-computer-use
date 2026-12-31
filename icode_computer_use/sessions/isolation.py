@@ -136,7 +136,17 @@ def probe_isolation_status() -> IsolationStatus:
         sid: int | None = current_session_id()
     except ComputerError, OSError:
         sid = None
-    interactive = None if sid is None else sid > 0
+    if sid is None:
+        interactive: bool | None = None
+    elif sid <= 0:
+        interactive = False
+    else:
+        connect_state = _win.query_session_connect_state(sid)
+        winsta_visible = _win.is_interactive_window_station()
+        if connect_state is None or winsta_visible is None:
+            interactive = None
+        else:
+            interactive = connect_state == _win.WTS_ACTIVE and winsta_visible
     prerequisites_ready = supported and service_state == "running" and child_enabled is True
 
     if not supported:
@@ -170,7 +180,7 @@ def probe_isolation_status() -> IsolationStatus:
 
 
 def resolve_isolation_mode(
-    requested: IsolationRequest,
+    requested: IsolationRequest | str,
     status: IsolationStatus | None = None,
     *,
     backend_available: bool = False,
@@ -178,10 +188,35 @@ def resolve_isolation_mode(
     """Resolve effective desktop mode BEFORE acquiring any desktop lease or publishing observations.
 
     ``auto`` cleanly falls back to ``local_cooperative`` (``backend="local"``, ``resource_id="local:default"``)
-    when Child Session prerequisites or runtime backend are unavailable. Explicit ``child`` fails closed.
+    when Child Session prerequisites or runtime backend are unavailable. Explicit ``child`` and unrecognized
+    isolation values fail closed.
     """
-    snap = probe_isolation_status() if status is None else status
-    if requested == "local":
+    norm = str(requested).strip().lower()
+    if norm not in {"local", "auto", "child"}:
+        raise ComputerError(
+            "unavailable",
+            f"Invalid ICODE_CUA_ISOLATION value {requested!r}; expected 'local', 'auto', or 'child'.",
+        )
+    req: IsolationRequest = norm  # type: ignore[assignment]
+    if req == "local":
+        snap = (
+            status
+            if status is not None
+            else IsolationStatus(
+                platform=sys.platform,
+                supported=False,
+                edition="",
+                mstscax_present=False,
+                service_state="unknown",
+                service_start_type="unknown",
+                child_enabled=None,
+                child_session_id=None,
+                elevated=None,
+                interactive_session=None,
+                prerequisites_ready=False,
+                reason="Local cooperative desktop mode requested.",
+            )
+        )
         return IsolationDecision(
             requested="local",
             mode="local_cooperative",
@@ -191,13 +226,15 @@ def resolve_isolation_mode(
             reason="Local cooperative desktop mode requested.",
             status=snap,
         )
-    if snap.prerequisites_ready and backend_available:
-        rid = f"child:session:{snap.child_session_id}" if snap.child_session_id is not None else "child:active"
+    snap = probe_isolation_status() if status is None else status
+    if snap.service_state == "access_denied":
+        raise ComputerError("permission_denied", f"Access denied probing TermService: {snap.reason}")
+    if snap.prerequisites_ready and backend_available and snap.child_session_id is not None:
         return IsolationDecision(
-            requested=requested,
+            requested=req,
             mode="child_session",
             backend="child",
-            resource_id=rid,
+            resource_id=f"child:session:{snap.child_session_id}",
             fallback=False,
             reason="Child Session prerequisites and isolated backend are active.",
             status=snap,
@@ -207,7 +244,7 @@ def resolve_isolation_mode(
         if snap.prerequisites_ready
         else snap.reason
     )
-    if requested == "child":
+    if req == "child":
         raise ComputerError("unavailable", f"Isolated Child Session mode unavailable: {detail}")
     return IsolationDecision(
         requested="auto",

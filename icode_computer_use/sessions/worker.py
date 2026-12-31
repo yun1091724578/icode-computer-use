@@ -9,10 +9,14 @@ the real native helper exits, and bounds all teardown paths under one coordinato
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import hashlib
 import json
+import os
 import shutil
+import stat
+import sys
 import tempfile
 import threading
 import time
@@ -26,10 +30,15 @@ from ..helper.process import ChildProcess, resolve_helper_argv, spawn_helper
 from ..lease import DesktopLease, default_private_lease_dir, normalize_resource_id
 from ..policy import ComputerConfig
 from ..protocol import ComputerError
+from . import _isolation_win32 as _win
 from .win_pipe import (
     Win32PipeConn,
     accept_pipe_client,
+    client_send_handshake,
+    connect_pipe_client,
     create_server_pipe,
+    current_session_id,
+    current_user_sid,
     server_verify_handshake,
 )
 
@@ -168,6 +177,7 @@ class SessionWorker:
         self._done_event = threading.Event()
         self.ready_event = threading.Event()
         self.stats = WorkerSessionStats()
+        self._survivor_reaper: threading.Thread | None = None
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -189,7 +199,7 @@ class SessionWorker:
         return lease
 
     @staticmethod
-    def _arm_survivor_lease_reaper(proc: ChildProcess, lease: DesktopLease) -> None:
+    def _arm_survivor_lease_reaper(proc: ChildProcess, lease: DesktopLease, *, daemon: bool = True) -> threading.Thread:
         """Keep the target-side lease held until an unkilled helper is positively confirmed exited."""
 
         def _watch() -> None:
@@ -200,7 +210,9 @@ class SessionWorker:
                         return
                 time.sleep(0.05)
 
-        threading.Thread(target=_watch, name="cua-worker-lease-reaper", daemon=True).start()
+        t = threading.Thread(target=_watch, name="cua-worker-lease-reaper", daemon=daemon)
+        t.start()
+        return t
 
     def _spawn_emergency_sender(self, proc: ChildProcess, stdin_lock: threading.Lock) -> threading.Thread:
         """Send best-effort cancel/release/shutdown off the coordinator thread so wedged stdin cannot stall kill."""
@@ -367,11 +379,212 @@ class SessionWorker:
             if proc is None or self.stats.helper_exited:
                 worker_lease.release()
             else:
-                self._arm_survivor_lease_reaper(proc, worker_lease)
+                self._survivor_reaper = self._arm_survivor_lease_reaper(proc, worker_lease)
             if log_dir is not None:
                 shutil.rmtree(log_dir, ignore_errors=True)
             with self._lock:
                 self._server = None
+
+    def wait_for_survivor_exit(self) -> None:
+        """Block standalone CLI exit until any surviving native helper is confirmed exited and lease released."""
+        reaper = self._survivor_reaper
+        if reaper is not None:
+            reaper.join()
+            self.stats.helper_exited = True
+
+
+_MAX_BOOTSTRAP_BYTES: Final = 32 * 1024
+
+
+def _platform() -> str:
+    return sys.platform
+
+
+def _read_and_unlink_bootstrap(path: Path) -> dict[str, Any]:
+    """Atomically claim, read, validate, and remove a one-use private bootstrap JSON file."""
+    if path.is_symlink() or path.is_junction() or path.parent.is_symlink() or path.parent.is_junction():
+        raise ComputerError("permission_denied", "Refusing symlink/junction bootstrap path.")
+    claimed = path.with_name(f"{path.name}.claimed")
+    if claimed.exists() or claimed.is_symlink() or claimed.is_junction():
+        raise ComputerError("permission_denied", "Bootstrap claim target already exists.")
+    os.replace(str(path), str(claimed))
+    fd = -1
+    try:
+        fd = os.open(str(claimed), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _MAX_BOOTSTRAP_BYTES:
+            raise ComputerError("permission_denied", "Bootstrap file is not a bounded regular file.")
+        with os.fdopen(fd, "rb", closefd=True) as fh:
+            fd = -1
+            raw = fh.read(_MAX_BOOTSTRAP_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            claimed.unlink(missing_ok=True)
+    if len(raw) > _MAX_BOOTSTRAP_BYTES:
+        raise ComputerError("permission_denied", "Bootstrap file exceeded size limit.")
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise ComputerError("bad_request", "Unsupported bootstrap schema.")
+    if float(data.get("expires_at", 0.0)) < time.time():
+        raise ComputerError("timeout", "Bootstrap token expired before worker started.")
+    return data
+
+
+def _config_from_bootstrap(raw: Any) -> ComputerConfig:
+    if not isinstance(raw, dict):
+        return ComputerConfig.from_env()
+    defaults = ComputerConfig()
+    return ComputerConfig(
+        helper_path=str(raw.get("helper_path") or ""),
+        lease_dir=str(raw.get("lease_dir") or ""),
+        block_system_input=bool(raw.get("block_system_input", defaults.block_system_input)),
+        allow_elevated=bool(raw.get("allow_elevated", defaults.allow_elevated)),
+        allow_agent_host=bool(raw.get("allow_agent_host", defaults.allow_agent_host)),
+        allowed_apps=_norm_tokens(raw.get("allowed_apps")),
+        blocked_apps=_norm_tokens(raw.get("blocked_apps")) or defaults.blocked_apps,
+        blocked_hotkeys=_norm_tokens(raw.get("blocked_hotkeys")) or defaults.blocked_hotkeys,
+        session_idle_seconds=float(raw.get("session_idle_seconds", defaults.session_idle_seconds)),
+        close_timeout=float(raw.get("close_timeout", defaults.close_timeout)),
+    )
+
+
+def _send_ctrl(conn: Win32PipeConn, obj: dict[str, Any]) -> None:
+    with contextlib.suppress(OSError, TimeoutError, ComputerError):
+        if not conn.closed:
+            conn.write_all((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"), timeout_ms=2000)
+
+
+def run_worker_bootstrap(bootstrap_path: Path, *, wait_cmd_timeout_ms: int = 30000) -> int:
+    """Inert bootstrap entry point: authenticate on control pipe, wait for ``start``/``abort``, then serve once."""
+    boot = _read_and_unlink_bootstrap(bootstrap_path)
+    sid = current_session_id()
+    expected_child_sid = int(boot["expected_child_session_id"])
+    expected_client_sid = int(boot["expected_client_session_id"])
+    cfg = _config_from_bootstrap(boot.get("config"))
+
+    auth_failure: str | None = None
+    if sid != expected_child_sid:
+        auth_failure = f"Worker running in session {sid}, expected {expected_child_sid}."
+    elif _platform() == "win32":
+        if current_user_sid() != str(boot.get("expected_user_sid") or ""):
+            auth_failure = "Worker user SID does not match bootstrap owner."
+        else:
+            elevated = _win.query_token_elevated()
+            if elevated is True:
+                auth_failure = "Refusing elevated Child Session worker process."
+            elif elevated is not False:
+                auth_failure = "Unable to confirm non-elevated Child Session worker token."
+
+    ctrl = connect_pipe_client(str(boot["ctrl_pipe_id"]))
+    try:
+        if _platform() == "win32" and ctrl.server_session_id() != expected_client_sid:
+            raise ComputerError("permission_denied", "Control pipe server session ID mismatch.")
+        client_send_handshake(ctrl, str(boot["ctrl_token"]))
+        if auth_failure is not None:
+            _send_ctrl(ctrl, {"event": "auth_error", "code": "permission_denied", "message": auth_failure})
+            with contextlib.suppress(OSError, TimeoutError, ComputerError):
+                ctrl.flush_outbound(timeout_s=0.5)
+            return 1
+        _send_ctrl(ctrl, {"event": "bootstrap_ready", "pid": os.getpid(), "session_id": sid})
+
+        try:
+            cmd_raw = ctrl.read_line(max_bytes=4096, timeout_ms=wait_cmd_timeout_ms)
+        except OSError, TimeoutError:
+            return 0
+        if cmd_raw is None:
+            return 0
+        cmd_obj = json.loads(cmd_raw.decode("utf-8"))
+        if not isinstance(cmd_obj, dict) or cmd_obj.get("cmd") != "start":
+            return 0
+
+        worker = SessionWorker(
+            str(boot["data_pipe_id"]),
+            str(boot["data_token"]),
+            config=cfg,
+            expected_client_session_id=expected_client_sid,
+            resource_id=str(boot["resource_id"]),
+            worker_lease_dir=Path(str(boot["worker_lease_dir"])),
+            cleanup_grace_s=min(max(0.5, cfg.close_timeout), 4.0),
+        )
+        serve_err: list[BaseException] = []
+        serve_done = threading.Event()
+
+        def _serve() -> None:
+            try:
+                worker.serve_once(accept_timeout_s=20.0)
+            except BaseException as exc:  # noqa: BLE001
+                serve_err.append(exc)
+            finally:
+                serve_done.set()
+
+        t_serve = threading.Thread(target=_serve, name="cua-worker-serve", daemon=False)
+        t_serve.start()
+
+        while not worker.ready_event.is_set() and not serve_done.is_set():
+            worker.ready_event.wait(timeout=0.05)
+
+        if serve_err:
+            err = serve_err[0]
+            code = err.code if isinstance(err, ComputerError) else "unavailable"
+            msg = err.message if isinstance(err, ComputerError) else str(err)
+            _send_ctrl(ctrl, {"event": "error", "code": code, "message": msg})
+            t_serve.join(timeout=2.0)
+            return 1
+
+        _send_ctrl(ctrl, {"event": "data_pipe_ready"})
+
+        def _ctrl_listener() -> None:
+            while not serve_done.is_set() and not ctrl.closed:
+                try:
+                    line = ctrl.read_line(max_bytes=4096, timeout_ms=200)
+                except TimeoutError:
+                    continue
+                except OSError, ComputerError:
+                    worker.stop()
+                    return
+                if line is None:
+                    worker.stop()
+                    return
+                with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError):
+                    req = json.loads(line.decode("utf-8"))
+                    if isinstance(req, dict) and req.get("cmd") in {"stop", "abort"}:
+                        worker.stop()
+                        return
+
+        t_ctrl = threading.Thread(target=_ctrl_listener, name="cua-worker-ctrl", daemon=True)
+        t_ctrl.start()
+        t_serve.join()
+        # Keep standalone worker process alive until any surviving native helper is positively exited.
+        worker.wait_for_survivor_exit()
+        _send_ctrl(
+            ctrl,
+            {
+                "event": "worker_exited",
+                "helper_exited": worker.stats.helper_exited,
+                "shutdown_confirmed": worker.stats.shutdown_confirmed,
+                "tree_terminated": worker.stats.tree_terminated,
+            },
+        )
+        ctrl.flush_outbound(timeout_s=0.5)
+        return 0 if worker.stats.helper_exited else 1
+    finally:
+        ctrl.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Authenticated Child Session worker for icode-computer-use.")
+    parser.add_argument("--bootstrap", required=True, type=Path, help="Private one-use bootstrap JSON file.")
+    args = parser.parse_args(argv)
+    try:
+        return run_worker_bootstrap(args.bootstrap)
+    except BaseException:  # noqa: BLE001
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
 
 __all__ = [
@@ -380,5 +593,6 @@ __all__ = [
     "SessionWorker",
     "WorkerSessionStats",
     "clamp_rpc_request",
+    "run_worker_bootstrap",
     "worker_lease_filename",
 ]

@@ -11,21 +11,23 @@ import functools
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from dataclasses import replace
 
 from . import protocol as p
 from . import shutdown as sd
 from .lease import DesktopLease  # noqa: F401  (re-exported for runtime callers/tests)
 from .policy import ComputerConfig, Owner, OwnerKey
-from .sessions import DEFAULT_LOCAL_RESOURCE_ID, UNSET, DomainPool, ResourceResolver, SessionBackend, UnsetType
+from .sessions import UNSET, DomainPool, OwnerSlot, ResourceResolver, RuntimeInstance, SessionBackend, UnsetType
+from .sessions.bridge import create_pipe_bridge_driver
+from .sessions.child_backend import ChildSessionBackend
 from .shutdown import CloseOutcome
 from .shutdown import DeadlineExceeded as _DeadlineExceeded
 
 logger = logging.getLogger(__name__)
 
 DriverFactory = Callable[[Owner, ComputerConfig], p.ComputerDriver]
-_State = Literal["STARTING", "READY", "CLOSING", "CLOSED"]
+_Instance = RuntimeInstance
+_Slot = OwnerSlot
 _DEADLINE_CANCEL_GRACE_SECONDS = 0.05
 _CALLER_CANCEL_GRACE_SECONDS = 1.0
 _RELEASE_INPUTS_TIMEOUT_SECONDS = 1.5
@@ -39,33 +41,6 @@ def _default_driver_factory(owner: Owner, config: ComputerConfig) -> p.ComputerD
 
 def _limit(seconds: float) -> float | None:
     return seconds if seconds > 0 else None
-
-
-@dataclass(eq=False)
-class _Instance:
-    owner: Owner
-    driver: p.ComputerDriver
-    resource_id: str = DEFAULT_LOCAL_RESOURCE_ID
-    config_version: int = 0
-    state: _State = "STARTING"
-    ever_ready: bool = False
-    failure_reported: bool = False
-    last_used: float = field(default_factory=time.monotonic)
-    close_task: asyncio.Task[CloseOutcome] | None = None
-    finish_task: asyncio.Task[None] | None = None
-    reap_task: asyncio.Task[None] | None = None
-    pending_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
-
-
-@dataclass
-class _Slot:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    admitted: int = 0
-    close_epoch: int = 0
-    invocation_id: str | None = None
-    first_call: float = 0.0
-    current: _Instance | None = None
-    idle_task: asyncio.Task[None] | None = None
 
 
 class ComputerRegistry:
@@ -82,9 +57,8 @@ class ComputerRegistry:
         self._slots: dict[OwnerKey, _Slot] = {}
         # A takeover ends input for the host invocation across helper restarts and desktop resources.
         self._takeovers: dict[OwnerKey, str | None] = {}
-        self._domains: DomainPool[_Instance] = DomainPool(
-            session_backend=session_backend, resource_resolver=resource_resolver
-        )
+        backend = session_backend or ChildSessionBackend(bridge_factory=create_pipe_bridge_driver)
+        self._domains: DomainPool[_Instance] = DomainPool(session_backend=backend, resource_resolver=resource_resolver)
         self._loop: asyncio.AbstractEventLoop | None = None
 
     @property
@@ -128,6 +102,8 @@ class ComputerRegistry:
     def _instance_matches_config(self, inst: _Instance, owner: Owner | None = None) -> bool:
         if inst.config_version != self._domains.config_version:
             return False
+        if inst.pinned_target and not self._domains.has_custom_resolver:
+            return True
         target_owner = inst.owner if owner is None else owner
         try:
             return inst.resource_id == self._domains.resolve_resource_id(target_owner, self.config)
@@ -250,11 +226,14 @@ class ComputerRegistry:
             if slot.current is not None:
                 targets.add(slot.current)
         pairs = [(inst, task) for inst in targets if (task := self._begin_close(slot, inst)) is not None]
+        err: p.ComputerError | None = None
         if pairs:
             outcomes = await asyncio.gather(*(asyncio.shield(task) for _, task in pairs))
             err = self._domains.acknowledge_outcomes([i for i, _ in pairs], outcomes, caller_visible=caller_visible)
-            if err is not None:
-                raise err
+        if caller_visible:
+            self._domains.on_explicit_close(key)
+        if err is not None:
+            raise err
         return bool(pairs)
 
     def terminate_all_sync(self) -> None:
@@ -277,14 +256,19 @@ class ComputerRegistry:
             inst.pending_tasks.clear()
             inst.reap_task = inst.close_task = inst.finish_task = None
             if self._terminate(inst):
-                inst.state = "CLOSED"
-            else:
-                inst.state = "CLOSING"
-                self._domains.get(inst.resource_id).quota.add(inst)
-                self._arm_exit_watcher(inst)
+                with contextlib.suppress(Exception):
+                    inst.driver.finalize_exit()
+                if not inst.driver.is_open:
+                    inst.state = "CLOSED"
+                    continue
+            inst.state = "CLOSING"
+            self._domains.get(inst.resource_id).quota.add(inst)
+            self._arm_exit_watcher(inst)
         self._slots = {}
         self._loop = None
         self._domains.release_empty()
+        if not self._quota:
+            self._domains.close_backend_sync()
 
     def _bind_loop(self) -> None:
         loop = asyncio.get_running_loop()
@@ -328,13 +312,15 @@ class ComputerRegistry:
             on_cancel_hang=_on_hang if slot is not None else None,
         )
 
-    async def _drain_owner_closing(self, key: OwnerKey) -> None:
-        for inst in [inst for inst in self._quota if inst.owner.key == key and inst.state == "CLOSING"]:
-            if (task := self._begin_close(None, inst)) is not None:
-                out = await asyncio.shield(task)
-                self._domains.acknowledge_one(inst, out)
-                if out.cleanup_error is not None:
-                    raise out.cleanup_error
+    async def _close_and_ack(self, slot: _Slot | None, inst: _Instance, *, deadline: float | None = None) -> None:
+        if (task := self._begin_close(slot, inst)) is None:
+            return
+        out = await sd.await_shielded_bounded(
+            task, deadline, f"Desktop helper did not start within {self.config.start_timeout:g}s."
+        )
+        self._domains.acknowledge_one(inst, out)
+        if out.cleanup_error is not None:
+            raise out.cleanup_error
 
     async def _acquire(self, slot: _Slot, owner: Owner, bound: _Instance | None, seen_epoch: int) -> _Instance:
         inst = slot.current
@@ -345,39 +331,46 @@ class ComputerRegistry:
             if inst is not bound or not self._instance_matches_config(inst, owner):
                 raise p.ComputerError("not_found", "Desktop helper was closed or restarted.")
             return inst
+        start_limit = _limit(self.config.start_timeout)
+        deadline = (time.monotonic() + start_limit) if start_limit is not None else None
         if inst is not None:
             if self._instance_matches_config(inst, owner):
                 return inst
-            if (task := self._begin_close(slot, inst)) is not None:
-                out = await asyncio.shield(task)
-                self._domains.acknowledge_one(inst, out)
-                if out.cleanup_error is not None:
-                    raise out.cleanup_error
-        await self._drain_owner_closing(owner.key)
+            await self._close_and_ack(slot, inst, deadline=deadline)
+        for closing in [i for i in self._quota if i.owner.key == owner.key and i.state == "CLOSING"]:
+            await self._close_and_ack(None, closing, deadline=deadline)
         if not self._slot_valid(owner.key, slot, seen_epoch):
             raise p.ComputerError("not_found", "Desktop helper was closed while waiting.")
-        return await self._start(slot, owner, seen_epoch)
+        return await self._start(slot, owner, seen_epoch, deadline=deadline)
 
-    async def _start(self, slot: _Slot, owner: Owner, seen_epoch: int) -> _Instance:
-        cfg_ver, factory, base_config = self._domains.config_version, self._factory, self.config
-        resource_id = self._domains.resolve_resource_id(owner, base_config)
-        self._domains.ensure_factory_allowed(resource_id, factory, _default_driver_factory)
-        await self._domains.ensure_singleton(owner, resource_id, self._slots, self._begin_close, self._finish)
-        if not self._slot_valid(owner.key, slot, seen_epoch):
-            raise p.ComputerError("not_found", "Desktop helper was closed while waiting.")
-        if (
-            self._domains.config_version != cfg_ver
-            or self._domains.resolve_resource_id(owner, self.config) != resource_id
-        ):
-            raise p.ComputerError("not_found", "Desktop configuration changed while waiting; retry the call.")
-        domain, driver = self._domains.acquire_driver(resource_id, owner, base_config, factory)
-        inst = _Instance(owner, driver, resource_id=resource_id, config_version=cfg_ver)
+    async def _start(self, slot: _Slot, owner: Owner, seen_epoch: int, *, deadline: float | None = None) -> _Instance:
+        factory, base_config = self._factory, self.config
+        if deadline is None and (start_limit := _limit(base_config.start_timeout)) is not None:
+            deadline = time.monotonic() + start_limit
+        resource_id, cfg_ver, pinned, domain, driver = await self._domains.admit_start(
+            owner,
+            base_config,
+            factory,
+            _default_driver_factory,
+            self._slots,
+            self._begin_close,
+            self._finish,
+            lambda: self._slot_valid(owner.key, slot, seen_epoch),
+            lambda: self.config,
+            deadline=deadline,
+        )
+        inst = _Instance(owner, driver, resource_id=resource_id, config_version=cfg_ver, pinned_target=pinned)
         domain.quota.add(inst)
         slot.current = inst
         try:
+            if not self._slot_valid(owner.key, slot, seen_epoch) or not self._instance_matches_config(inst, owner):
+                raise p.ComputerError("not_found", "Desktop helper closed or configuration changed during startup.")
+            remaining = (deadline - time.monotonic()) if deadline is not None else 0.0
+            if deadline is not None and remaining <= 0.0:
+                raise _DeadlineExceeded
             await self._await_bounded(
                 inst.driver.start(on_disconnect=functools.partial(self._on_disconnect, inst)),
-                base_config.start_timeout,
+                remaining if deadline is not None else 0.0,
                 inst,
             )
             if (
@@ -390,38 +383,33 @@ class ComputerRegistry:
                 raise p.ComputerError("not_found", "Desktop helper closed or configuration changed during startup.")
         except _DeadlineExceeded as exc:
             logger.warning("Desktop helper for %s did not start within %gs", owner.key, base_config.start_timeout)
-            self._retire_or_close(slot, inst)
+            await self._retire_or_close(slot, inst, deadline=deadline)
             raise p.ComputerError(
                 "timeout", f"Desktop helper did not start within {base_config.start_timeout:g}s."
             ) from exc
         except GeneratorExit:
             raise
         except BaseException:
-            self._retire_or_close(slot, inst)
+            await self._retire_or_close(slot, inst, deadline=deadline)
             raise
         inst.state = "READY"
         inst.ever_ready = True
         return inst
 
-    def _retire_or_close(self, slot: _Slot, inst: _Instance) -> None:
-        """Retire an already-closed unstarted instance synchronously so loop teardown never leaks a close task."""
-        if (
-            not inst.ever_ready
-            and not inst.driver.is_open
-            and inst.state == "STARTING"
-            and inst.close_task is None
-            and inst.finish_task is None
-        ):
-            inst.state = "CLOSED"
-            if slot.current is inst:
-                self._cancel_idle(slot)
-                slot.current = None
-                self._maybe_drop_slot(inst.owner.key, slot)
-            self._domains.discard_and_release(inst.resource_id, inst)
-            with contextlib.suppress(Exception):
-                inst.driver.finalize_exit()
+    def _detach_slot(self, slot: _Slot | None, inst: _Instance) -> None:
+        if slot is not None and slot.current is inst:
+            self._cancel_idle(slot)
+            slot.current = None
+            self._maybe_drop_slot(inst.owner.key, slot)
+
+    async def _retire_or_close(self, slot: _Slot, inst: _Instance, *, deadline: float | None = None) -> None:
+        """Finalize an already-closed unstarted instance off-loop, bounded by *deadline* while retaining ownership."""
+        if inst.ever_ready or inst.driver.is_open or inst.state != "STARTING" or inst.close_task or inst.finish_task:
+            self._begin_close(slot, inst)
             return
-        self._begin_close(slot, inst)
+        inst.state = "CLOSING"
+        self._detach_slot(slot, inst)
+        await self._finish(inst, record_gate=False, deadline=deadline)
 
     def _settle(self, slot: _Slot, inst: _Instance) -> bool:
         """Commit helper reuse and publication of its interaction IDs together."""
@@ -447,10 +435,7 @@ class ComputerRegistry:
             return None
         loop = asyncio.get_running_loop()
         inst.state = "CLOSING"
-        if slot is not None and slot.current is inst:
-            self._cancel_idle(slot)
-            slot.current = None
-            self._maybe_drop_slot(inst.owner.key, slot)
+        self._detach_slot(slot, inst)
         if inst.close_task is None or inst.close_task.done():
             inst.close_task = loop.create_task(self._run_close(inst))
             inst.close_task.add_done_callback(sd.consume_task_exception)
@@ -485,24 +470,24 @@ class ComputerRegistry:
                     self._arm_exit_watcher(inst)
             raise
 
+        out: CloseOutcome | None = None
         if reason is None:
             out = CloseOutcome.snapshot(inst.driver, finished=True, error=cleanup_error)
+        else:
+            logger.warning("Graceful close of CUA helper %s failed (%s); killing it", inst.owner.key, reason)
+            if await sd.run_sync(self._terminate, inst):
+                forced = reason if inst.driver.peek_shutdown().forced else None
+                out = CloseOutcome.snapshot(inst.driver, finished=True, error=cleanup_error, forced_reason=forced)
+        if out is not None:
             await self._finish(inst, out)
-            return out
-
-        logger.warning("Graceful close of CUA helper %s failed (%s); killing it", inst.owner.key, reason)
-        if await sd.run_sync(self._terminate, inst):
-            forced = reason if inst.driver.peek_shutdown().forced else None
-            out = CloseOutcome.snapshot(inst.driver, finished=True, error=cleanup_error, forced_reason=forced)
-            await self._finish(inst, out)
-            return out
+            if inst.state == "CLOSED":
+                return out
 
         inst.close_task = None
         self._arm_exit_watcher(inst)
         msg = f"Desktop helper for {inst.owner.key} could not be terminated; lease remains reserved until exit is confirmed."
         out = CloseOutcome.snapshot(inst.driver, error=cleanup_error)
-        if out.cleanup_error is not None:
-            msg = f"{out.cleanup_error.message} {msg}"
+        msg = f"{out.cleanup_error.message} {msg}" if out.cleanup_error is not None else msg
         return replace(out, cleanup_error=p.ComputerError("unavailable", msg))
 
     def _arm_exit_watcher(self, inst: _Instance) -> None:
@@ -518,7 +503,8 @@ class ComputerRegistry:
                 while inst.state == "CLOSING":
                     if not inst.driver.is_open:
                         await self._finish(inst)
-                        return
+                        if inst.state == "CLOSED":
+                            return
                     await asyncio.sleep(0.05)
             except asyncio.CancelledError:
                 return
@@ -529,39 +515,50 @@ class ComputerRegistry:
         inst.reap_task = loop.create_task(_watch())
         inst.reap_task.add_done_callback(sd.consume_task_exception)
 
-    async def _finish(self, inst: _Instance, out: CloseOutcome | None = None) -> None:
+    async def _finish(
+        self,
+        inst: _Instance,
+        out: CloseOutcome | None = None,
+        *,
+        record_gate: bool = True,
+        deadline: float | None = None,
+    ) -> None:
         if inst.state == "CLOSED":
             return
-        if inst.finish_task is not None and not inst.finish_task.done():
-            await asyncio.shield(inst.finish_task)
-            return
+        task = inst.finish_task if inst.finish_task is not None and not inst.finish_task.done() else None
+        if task is None:
 
-        async def _commit() -> None:
-            try:
-                await sd.run_sync(inst.driver.finalize_exit)
-            except asyncio.CancelledError:
-                self._arm_exit_watcher(inst)
-                raise
-            except Exception:
-                logger.exception("Could not finalize an exited desktop helper")
-            inst.state = "CLOSED"
-            inst.close_task = None
-            reap, inst.reap_task = inst.reap_task, None
-            if reap is not None and not reap.done() and reap is not asyncio.current_task():
-                with contextlib.suppress(RuntimeError):
-                    reap.cancel()
-            self._domains.record_finish(
-                inst.resource_id, inst, out or CloseOutcome.snapshot(inst.driver, finished=True)
-            )
+            async def _commit() -> None:
+                try:
+                    try:
+                        await sd.run_sync(inst.driver.finalize_exit)
+                    except asyncio.CancelledError:
+                        self._arm_exit_watcher(inst)
+                        raise
+                    except Exception:
+                        logger.exception("Could not finalize an exited desktop helper")
+                    if inst.driver.is_open:
+                        self._arm_exit_watcher(inst)
+                        return
+                    final_out = (out or CloseOutcome.snapshot(inst.driver, finished=True)) if record_gate else None
+                    await self._domains.finish_instance_async(inst.resource_id, inst, final_out)
+                    inst.state = "CLOSED"
+                    inst.close_task = None
+                    reap, inst.reap_task = inst.reap_task, None
+                    if reap is not asyncio.current_task():
+                        sd.cancel_tasks(reap)
+                finally:
+                    if inst.finish_task is asyncio.current_task():
+                        inst.finish_task = None
 
-        task = asyncio.get_running_loop().create_task(_commit())
-        inst.finish_task = task
-        task.add_done_callback(sd.consume_task_exception)
-        try:
+            task = asyncio.get_running_loop().create_task(_commit())
+            inst.finish_task = task
+            task.add_done_callback(sd.consume_task_exception)
+        if deadline is None:
             await asyncio.shield(task)
-        finally:
-            if inst.finish_task is task and task.done():
-                inst.finish_task = None
+        elif (rem := deadline - time.monotonic()) > 0.0:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=rem)
 
     def _maybe_drop_slot(self, key: OwnerKey, slot: _Slot) -> None:
         if slot.current is None and slot.admitted == 0 and slot.idle_task is None and self._slots.get(key) is slot:
@@ -569,9 +566,8 @@ class ComputerRegistry:
 
     def _cancel_idle(self, slot: _Slot) -> None:
         task, slot.idle_task = slot.idle_task, None
-        with contextlib.suppress(RuntimeError):
-            if task is not None and not task.done() and task is not asyncio.current_task():
-                task.cancel()
+        if task is not None and (sd.running_loop() is None or task is not asyncio.current_task()):
+            sd.cancel_tasks(task)
 
     def _arm_idle(self, slot: _Slot, inst: _Instance) -> None:
         self._cancel_idle(slot)

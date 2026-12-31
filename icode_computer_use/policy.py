@@ -199,6 +199,7 @@ class ComputerConfig:
     blocked_apps: frozenset[str] = DEFAULT_BLOCKED_APPS
     blocked_hotkeys: frozenset[str] = DEFAULT_BLOCKED_HOTKEYS
     lease_dir: str = ""
+    isolation: str = "auto"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> ComputerConfig:
@@ -270,6 +271,7 @@ class ComputerConfig:
             blocked_apps=blocked_apps,
             blocked_hotkeys=defaults.blocked_hotkeys | extra_hotkeys,
             lease_dir=source.get(_ENV_PREFIX + "LEASE_DIR", "").strip(),
+            isolation=source.get(_ENV_PREFIX + "ISOLATION", "").strip().lower() or defaults.isolation,
         )
 
 

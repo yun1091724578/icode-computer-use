@@ -24,6 +24,7 @@ from icode_computer_use.lease import DEFAULT_LOCAL_RESOURCE_ID, default_private_
 from icode_computer_use.policy import ComputerConfig, Owner
 from icode_computer_use.protocol import WaitRequest
 from icode_computer_use.runtime import ComputerRegistry
+from icode_computer_use.sessions._child_pip import build_pip_powershell_script
 from icode_computer_use.sessions.bridge import create_pipe_bridge_driver
 from icode_computer_use.sessions.isolation import probe_isolation_status
 from icode_computer_use.sessions.win_pipe import (
@@ -33,11 +34,6 @@ from icode_computer_use.sessions.win_pipe import (
     write_private_token,
 )
 from icode_computer_use.sessions.worker import SessionWorker
-
-# Verified from C:\Windows\System32\mstscax.dll TypeLib (Windows 10/11):
-_MSRDP_CLIENT9_CLSID = "8b918b82-7985-4c24-89df-c33ad2bbfbcd"
-_IMSRDP_EXTENDED_SETTINGS_IID = "302D8188-0052-4807-806A-362B628F9AC5"
-_IMSTSCAX_EVENTS_IID = "336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6"
 
 
 def _wtsapi32() -> Any:
@@ -111,134 +107,11 @@ def _enable_child_sessions() -> int:
 
 
 def _launch_pip(width: int, height: int, connect_timeout_s: int) -> int:
-    """Launch a WinForms PiP host using ``MsRdpClient9NotSafeForScripting`` + ``IMsRdpExtendedSettings``."""
+    """Launch a non-activating WinForms PiP host using the shared ``_child_pip`` builder."""
     if sys.platform != "win32":
         print("PiP launcher is only supported on Windows.", file=sys.stderr)
         return 2
-    safe_w = max(640, min(3840, int(width)))
-    safe_h = max(480, min(2160, int(height)))
-    safe_timeout_ms = max(5000, min(120000, int(connect_timeout_s) * 1000))
-
-    ps_script = rf"""
-$ErrorActionPreference = "Stop"
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$hostCode = @'
-using System;
-using System.Runtime.InteropServices;
-using System.Windows.Forms;
-
-[ComImport, Guid("{_IMSRDP_EXTENDED_SETTINGS_IID}"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IMsRdpExtendedSettings {{
-    void put_Property([MarshalAs(UnmanagedType.BStr)] string bstrPropertyName, [In] ref object pValue);
-    void get_Property([MarshalAs(UnmanagedType.BStr)] string bstrPropertyName, [Out] out object pValue);
-}}
-
-[ComImport, Guid("{_IMSTSCAX_EVENTS_IID}"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
-public interface IMsTscAxEvents {{
-    [DispId(1)] void OnConnecting();
-    [DispId(2)] void OnConnected();
-    [DispId(3)] void OnLoginComplete();
-    [DispId(4)] void OnDisconnected(int discReason);
-}}
-
-[ClassInterface(ClassInterfaceType.None)]
-public class ChildRdpEventSink : IMsTscAxEvents {{
-    public Action OnConnectedAction;
-    public Action OnLoginCompleteAction;
-    public Action<int> OnDisconnectedAction;
-    public void OnConnecting() {{}}
-    public void OnConnected() {{ if (OnConnectedAction != null) OnConnectedAction(); }}
-    public void OnLoginComplete() {{ if (OnLoginCompleteAction != null) OnLoginCompleteAction(); }}
-    public void OnDisconnected(int discReason) {{ if (OnDisconnectedAction != null) OnDisconnectedAction(discReason); }}
-}}
-
-public class ChildRdpHost : AxHost {{
-    private AxHost.ConnectionPointCookie _cookie;
-    private readonly ChildRdpEventSink _sink = new ChildRdpEventSink();
-    public ChildRdpHost() : base("{_MSRDP_CLIENT9_CLSID}") {{}}
-    public dynamic Rdp {{ get {{ return this.GetOcx(); }} }}
-    public ChildRdpEventSink Sink {{ get {{ return _sink; }} }}
-
-    protected override void CreateSink() {{
-        _cookie = new AxHost.ConnectionPointCookie(this.GetOcx(), _sink, typeof(IMsTscAxEvents));
-    }}
-    protected override void DetachSink() {{
-        if (_cookie != null) {{ _cookie.Disconnect(); _cookie = null; }}
-    }}
-
-    public bool EnableChildSessionProperty() {{
-        IMsRdpExtendedSettings ext = (IMsRdpExtendedSettings)this.GetOcx();
-        object val = true;
-        ext.put_Property("ConnectToChildSession", ref val);
-        object verify;
-        ext.get_Property("ConnectToChildSession", out verify);
-        return verify is bool && (bool)verify;
-    }}
-}}
-'@
-Add-Type -TypeDefinition $hostCode -ReferencedAssemblies System.Windows.Forms,Microsoft.CSharp
-$script:exitCode = 0
-$script:loggedIn = $false
-$form = New-Object System.Windows.Forms.Form
-$form.Text = "iCode Computer-Use Child Session PiP (Isolated)"
-$form.Size = New-Object System.Drawing.Size({safe_w}, {safe_h})
-$rdpHost = New-Object ChildRdpHost
-$rdpHost.Dock = [System.Windows.Forms.DockStyle]::Fill
-$timeoutTimer = New-Object System.Windows.Forms.Timer
-$timeoutTimer.Interval = {safe_timeout_ms}
-$timeoutTimer.Add_Tick({{
-    $timeoutTimer.Stop()
-    if (-not $script:loggedIn) {{
-        [Console]::Error.WriteLine("Child Session login timed out.")
-        $script:exitCode = 3
-        $form.Close()
-    }}
-}})
-$rdpHost.Sink.OnConnectedAction = [Action]{{ Write-Output "EVENT:OnConnected" }}
-$rdpHost.Sink.OnLoginCompleteAction = [Action]{{
-    $script:loggedIn = $true
-    $timeoutTimer.Stop()
-    Write-Output "EVENT:OnLoginComplete"
-}}
-$rdpHost.Sink.OnDisconnectedAction = [Action[int]]{{
-    param($reason)
-    $timeoutTimer.Stop()
-    Write-Output ("EVENT:OnDisconnected:" + $reason)
-    if (-not $script:loggedIn) {{
-        $script:exitCode = 4
-        $form.Close()
-    }}
-}}
-([System.ComponentModel.ISupportInitialize]$rdpHost).BeginInit()
-$form.Controls.Add($rdpHost)
-([System.ComponentModel.ISupportInitialize]$rdpHost).EndInit()
-$form.Add_Shown({{
-    try {{
-        if (-not $rdpHost.EnableChildSessionProperty()) {{
-            throw "Failed to enable ConnectToChildSession extended property."
-        }}
-        $ocx = $rdpHost.Rdp
-        $ocx.Server = "localhost"
-        $ocx.AdvancedSettings9.EnableCredSspSupport = $true
-        $ocx.AdvancedSettings9.RedirectClipboard = $false
-        $ocx.AdvancedSettings9.RedirectDrives = $false
-        $ocx.AdvancedSettings9.RedirectPrinters = $false
-        $ocx.AdvancedSettings9.RedirectPorts = $false
-        $ocx.AdvancedSettings9.RedirectSmartCards = $false
-        $ocx.DesktopWidth = {safe_w}
-        $ocx.DesktopHeight = {safe_h}
-        $timeoutTimer.Start()
-        $ocx.Connect()
-    }} catch {{
-        [Console]::Error.WriteLine("PiP launch error: " + $_.Exception.Message)
-        $script:exitCode = 2
-        $form.Close()
-    }}
-}})
-[System.Windows.Forms.Application]::Run($form)
-exit $script:exitCode
-"""
+    ps_script = build_pip_powershell_script(width=width, height=height, connect_timeout_s=connect_timeout_s)
     proc = subprocess.run(["powershell.exe", "-NoProfile", "-STA", "-Command", ps_script], check=False)
     return int(proc.returncode)
 

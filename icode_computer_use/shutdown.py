@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -111,6 +112,19 @@ def cancel_tasks(*tasks: asyncio.Future[Any] | None, loop_closed: bool = False) 
         else:
             with contextlib.suppress(RuntimeError):
                 task.cancel()
+
+
+async def await_shielded_bounded[T](task: asyncio.Future[T], deadline: float | None, timeout_message: str) -> T:
+    """Await shielded *task* bounded by absolute *deadline*, raising ``ComputerError("timeout", ...)``."""
+    if deadline is None:
+        return await asyncio.shield(task)
+    rem = deadline - time.monotonic()
+    if rem <= 0.0:
+        raise ComputerError("timeout", timeout_message)
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=rem)
+    except TimeoutError as exc:
+        raise ComputerError("timeout", timeout_message) from exc
 
 
 async def run_sync[T](fn: Callable[..., T], *args: Any) -> T:

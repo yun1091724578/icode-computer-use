@@ -53,6 +53,24 @@ _SW_HIDE = 0
 _WAIT_OBJECT_0 = 0
 _COINIT_APARTMENTTHREADED = 0x2
 _COINIT_DISABLE_OLE1DDE = 0x4
+_WTS_CONNECT_STATE = 8
+WTS_ACTIVE = 0
+_UOI_FLAGS = 1
+_WSF_VISIBLE = 0x0001
+_PROCESS_TERMINATE = 0x0001
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_SYNCHRONIZE = 0x00100000
+_STILL_ACTIVE = 259
+_ERROR_INVALID_PARAMETER = 87
+_WAIT_FAILED = 0xFFFFFFFF
+
+
+class _UserObjectFlags(ctypes.Structure):
+    _fields_ = [
+        ("fInherit", ctypes.c_int),
+        ("fReserved", ctypes.c_int),
+        ("dwFlags", ctypes.c_uint32),
+    ]
 
 
 def _last_error() -> int:
@@ -321,3 +339,175 @@ def run_elevated_binary(binary: Path, params: str, timeout: float) -> tuple[bool
         if com_init:
             with contextlib.suppress(Exception):
                 ole32.CoUninitialize()
+
+
+def query_session_connect_state(session_id: int) -> int | None:
+    """Return WTS connect state (0 == ``WTSActive``) for *session_id*, or ``None`` if unreadable."""
+    if sys.platform != "win32":
+        return None
+    try:
+        wts = cast(Any, ctypes).WinDLL("wtsapi32", use_last_error=True)
+    except OSError:
+        return None
+    wts.WTSQuerySessionInformationW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    wts.WTSQuerySessionInformationW.restype = ctypes.c_int
+    wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+    wts.WTSFreeMemory.restype = None
+
+    buf = ctypes.c_void_p()
+    returned = ctypes.c_uint32(0)
+    if not wts.WTSQuerySessionInformationW(
+        None, int(session_id), _WTS_CONNECT_STATE, ctypes.byref(buf), ctypes.byref(returned)
+    ):
+        return None
+    try:
+        if not buf.value or returned.value < ctypes.sizeof(ctypes.c_int):
+            return None
+        return int(ctypes.cast(buf, ctypes.POINTER(ctypes.c_int)).contents.value)
+    finally:
+        if buf.value:
+            wts.WTSFreeMemory(buf)
+
+
+def is_interactive_window_station() -> bool | None:
+    """Return True if the current process window station has ``WSF_VISIBLE``, or ``None`` on query failure."""
+    if sys.platform != "win32":
+        return None
+    try:
+        u32 = cast(Any, ctypes).WinDLL("user32", use_last_error=True)
+    except OSError:
+        return None
+    u32.GetProcessWindowStation.argtypes = []
+    u32.GetProcessWindowStation.restype = ctypes.c_void_p
+    u32.GetUserObjectInformationW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    u32.GetUserObjectInformationW.restype = ctypes.c_int
+
+    hwinsta = u32.GetProcessWindowStation()
+    if not hwinsta:
+        return None
+    flags = _UserObjectFlags()
+    needed = ctypes.c_uint32(0)
+    if not u32.GetUserObjectInformationW(
+        hwinsta, _UOI_FLAGS, ctypes.byref(flags), ctypes.sizeof(flags), ctypes.byref(needed)
+    ):
+        return None
+    return bool(flags.dwFlags & _WSF_VISIBLE)
+
+
+def is_process_alive(pid: int) -> bool | None:
+    """Return True if Windows process *pid* is running, False if positively exited, or None if indeterminate."""
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    k32 = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    k32.GetExitCodeProcess.restype = ctypes.c_int
+    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.WaitForSingleObject.restype = ctypes.c_uint32
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+
+    hproc = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION | _SYNCHRONIZE, 0, int(pid))
+    if not hproc:
+        err = _last_error()
+        return False if err == _ERROR_INVALID_PARAMETER else None
+    try:
+        wait_rc = int(k32.WaitForSingleObject(hproc, 0))
+        if wait_rc == _WAIT_OBJECT_0:
+            return False
+        code = ctypes.c_uint32(0)
+        if k32.GetExitCodeProcess(hproc, ctypes.byref(code)):
+            return int(code.value) == _STILL_ACTIVE
+        return None
+    finally:
+        k32.CloseHandle(hproc)
+
+
+def open_process_handle(pid: int) -> int | None:
+    """Open a pinned Win32 handle to *pid* (query + synchronize + terminate) to prevent PID-reuse races."""
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    k32 = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    hproc = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION | _SYNCHRONIZE | _PROCESS_TERMINATE, 0, int(pid))
+    return int(hproc) if hproc else None
+
+
+def is_handle_alive(handle: int) -> bool | None:
+    """Return True if pinned process *handle* is running, False if positively exited, or None if indeterminate."""
+    if sys.platform != "win32" or not handle:
+        return None
+    k32 = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)
+    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.WaitForSingleObject.restype = ctypes.c_uint32
+    wait_rc = int(k32.WaitForSingleObject(ctypes.c_void_p(int(handle)), 0))
+    if wait_rc == _WAIT_OBJECT_0:
+        return False
+    if wait_rc == WAIT_TIMEOUT:
+        return True
+    if wait_rc == _WAIT_FAILED:
+        return None
+    return None
+
+
+def terminate_process_handle(handle: int) -> bool:
+    """Terminate ONLY the exact pinned process (never recursive ``taskkill /F /T``)."""
+    if sys.platform != "win32" or not handle:
+        return False
+    k32 = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)
+    k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.TerminateProcess.restype = ctypes.c_int
+    return bool(k32.TerminateProcess(ctypes.c_void_p(int(handle)), 1))
+
+
+def terminate_single_pid(pid: int) -> bool:
+    """Non-recursive single-process termination fallback (never kills detached breakaway child apps)."""
+    if sys.platform != "win32" or pid <= 0:
+        return False
+    k32 = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.TerminateProcess.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    hproc = k32.OpenProcess(_PROCESS_TERMINATE, 0, int(pid))
+    if not hproc:
+        return False
+    try:
+        return bool(k32.TerminateProcess(hproc, 1))
+    finally:
+        k32.CloseHandle(hproc)
+
+
+def close_handle(handle: int) -> None:
+    if sys.platform != "win32" or not handle:
+        return
+    k32 = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    k32.CloseHandle(ctypes.c_void_p(int(handle)))
+
+
+def wait_named_pipe(pipe_path: str, timeout_ms: int) -> bool:
+    """Check whether a Windows Named Pipe server instance is ready without connecting or consuming it."""
+    if sys.platform != "win32":
+        return False
+    k32 = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)
+    k32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+    k32.WaitNamedPipeW.restype = ctypes.c_int
+    return bool(k32.WaitNamedPipeW(pipe_path, max(1, int(timeout_ms))))

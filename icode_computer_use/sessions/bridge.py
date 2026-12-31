@@ -27,6 +27,13 @@ MAX_INBOUND_REQ_BYTES: Final = 1024 * 1024
 _EOF_DRAIN_GRACE_SECONDS: Final = 5.0
 
 
+_BRIDGE_BOOTSTRAP_CODE: Final = (
+    "import runpy, sys; "
+    "sys.path.insert(0, sys.argv.pop(1)); "
+    "runpy.run_module('icode_computer_use.sessions.bridge', run_name='__main__', alter_sys=True)"
+)
+
+
 def bridge_helper_argv(
     pipe_id: str,
     token_file: Path,
@@ -34,13 +41,15 @@ def bridge_helper_argv(
     python_exe: str | None = None,
     expected_server_session_id: int | None = None,
 ) -> list[str]:
-    """Build the ``helper_argv`` vector to run this bridge module under ``HelperDriver``."""
+    """Build the ``helper_argv`` vector to run this bridge module reliably from any working directory."""
     pipe_full_path(pipe_id)  # Validate early before spawning.
+    pkg_root = str(Path(os.path.abspath(__file__)).parents[2])
     argv = [
         python_exe or sys.executable,
         "-u",
-        "-m",
-        "icode_computer_use.sessions.bridge",
+        "-c",
+        _BRIDGE_BOOTSTRAP_CODE,
+        pkg_root,
         "--pipe",
         pipe_id,
         "--token-file",

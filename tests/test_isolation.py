@@ -110,6 +110,25 @@ def test_resolve_isolation_mode_enforces_auto_fallback_and_strict_explicit_child
             iso.resolve_isolation_mode("child", snap, backend_available=backend_ok)
         assert err.value.code == "unavailable"
 
+    # Concrete child_session_id is required (no placeholder "child:active" lease ID).
+    ready_no_sid = _status(
+        service_state="running", child_enabled=True, child_session_id=None, prerequisites_ready=True, reason="ok"
+    )
+    dec_no_sid = iso.resolve_isolation_mode("auto", ready_no_sid, backend_available=True)
+    assert dec_no_sid.mode == "local_cooperative" and dec_no_sid.fallback
+    with pytest.raises(ComputerError) as err_no_sid:
+        iso.resolve_isolation_mode("child", ready_no_sid, backend_available=True)
+    assert err_no_sid.value.code == "unavailable"
+
+    # Unrecognized isolation values fail closed with unavailable.
+    with pytest.raises(ComputerError) as bad_req:
+        iso.resolve_isolation_mode("bogus", ready, backend_available=True)
+    assert bad_req.value.code == "unavailable"
+
+    # Explicit "local" never probes Windows when status is omitted.
+    dec_local_fast = iso.resolve_isolation_mode("local")
+    assert dec_local_fast.mode == "local_cooperative" and not dec_local_fast.fallback
+
 
 def test_enable_child_session_elevated_guards_uac_cancel_disabled_ci_and_verifies_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
